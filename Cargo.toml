@@ -1,0 +1,27 @@
+[package]
+name = "scores"
+version = "0.1.0"
+edition = "2024"
+description = "Music notation compiler: ABC <-> Score IR, compiled to WASM"
+license = "MIT"
+repository = "https://github.com/shinra-engine/scores"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+wasm = ["dep:wasm-bindgen", "dep:tsify", "dep:serde-wasm-bindgen"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+wasm-bindgen = { version = "=0.2.130", optional = true }
+tsify = { version = "0.5.8", default-features = false, features = ["js"], optional = true }
+serde-wasm-bindgen = { version = "0.6.5", optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true

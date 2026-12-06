@@ -1,0 +1,13 @@
+//! scores: a music-notation compiler.
+//!
+//! Front ends parse a notation into the [`ir::Score`] tree; back ends emit a
+//! notation from it. Built with `--features wasm`, the same API is exported to
+//! JavaScript (see `src/wasm.rs`).
+
+pub mod abc;
+pub mod ir;
+
+#[cfg(feature = "wasm")]
+mod wasm;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

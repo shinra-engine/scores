@@ -1,0 +1,64 @@
+name: Build and Release
+
+# Every push and PR: fmt, clippy, test and build the wasm package inside the
+# single-stage Dockerfile. Tags v*: also publish the package as a release asset.
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Docker build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build, lint and test
+        run: docker build -t scores .
+      - name: Extract the wasm package from the container
+        run: |
+          docker create --name scores scores
+          docker cp scores:/app/dist ./dist
+          docker rm scores
+          tar tzf dist/scores-wasm.tgz
+          test -f dist/package/scores_bg.wasm
+      - uses: actions/upload-artifact@v7
+        with:
+          name: scores-wasm
+          path: dist/scores-wasm.tgz
+
+  release:
+    name: GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: scores-wasm
+      - name: Tag must match Cargo.toml version
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          test "v${VERSION}" = "${GITHUB_REF_NAME}"
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" scores-wasm.tgz --repo "${GITHUB_REPOSITORY}" --generate-notes

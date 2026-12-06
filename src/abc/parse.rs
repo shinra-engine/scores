@@ -1,0 +1,563 @@
+//! ABC front end: source text -> Score IR.
+//!
+//! Supported (v0.1): header fields X T M L Q K; one voice; notes with
+//! accidentals, octave marks and lengths; rests; chords; ties; broken rhythm
+//! (`>` `<`); bar lines and repeats. Decorations, chord symbols, slurs, grace
+//! notes and lyric lines are skipped. Anything that would change the music in
+//! a way the IR cannot hold yet (tuplets, inline fields, variant endings,
+//! mid-tune M/L/K/Q, more voices) is a `ParseError` rather than silently wrong.
+
+use std::collections::HashMap;
+use std::ops::Mul;
+
+use crate::ir::*;
+
+pub fn parse(src: &str) -> Result<Score, ParseError> {
+    Parser::new(src).run()
+}
+
+struct Parser {
+    chars: Vec<char>,
+    /// UTF-16 offset of each char index (len + 1 entries).
+    u16: Vec<u32>,
+    pos: usize,
+    unit: Frac,
+    key: Key,
+    measure_acc: HashMap<(Step, i8), i8>,
+    events: Vec<Event>,
+    /// Length factor a preceding `>`/`<` left for the next note.
+    pending_broken: Option<Frac>,
+}
+
+fn is_field_start(c: &[char]) -> bool {
+    c.len() >= 2 && c[0].is_ascii_alphabetic() && c[1] == ':'
+}
+
+impl Parser {
+    fn new(src: &str) -> Self {
+        let chars: Vec<char> = src.chars().collect();
+        let mut u16 = Vec::with_capacity(chars.len() + 1);
+        let mut off = 0u32;
+        for c in &chars {
+            u16.push(off);
+            off += c.len_utf16() as u32;
+        }
+        u16.push(off);
+        Parser {
+            chars,
+            u16,
+            pos: 0,
+            unit: Frac::new(1, 8),
+            key: Key {
+                tonic: Step::C,
+                alter: 0,
+                mode: Mode::Major,
+            },
+            measure_acc: HashMap::new(),
+            events: Vec::new(),
+            pending_broken: None,
+        }
+    }
+
+    fn span(&self, start: usize, end: usize) -> Span {
+        Span {
+            start: self.u16[start],
+            end: self.u16[end],
+        }
+    }
+
+    fn err<T>(&self, msg: impl Into<String>, start: usize, end: usize) -> Result<T, ParseError> {
+        Err(ParseError {
+            message: msg.into(),
+            span: self.span(start, end.max(start + 1).min(self.chars.len())),
+        })
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+    fn peek_at(&self, n: usize) -> Option<char> {
+        self.chars.get(self.pos + n).copied()
+    }
+
+    fn line_end(&self, from: usize) -> usize {
+        let mut i = from;
+        while i < self.chars.len() && self.chars[i] != '\n' {
+            i += 1;
+        }
+        i
+    }
+
+    /// Field value without the `%` comment, trimmed.
+    fn field_value(&self, start: usize, end: usize) -> String {
+        let s: String = self.chars[start..end].iter().collect();
+        s.split('%').next().unwrap_or("").trim().to_string()
+    }
+
+    fn run(mut self) -> Result<Score, ParseError> {
+        let mut score = Score::default();
+        let mut unit: Option<Frac> = None;
+        let mut tempo_src: Option<(String, usize, usize)> = None;
+        let mut has_key = false;
+
+        // ---- header ----
+        while self.pos < self.chars.len() {
+            let start = self.pos;
+            let end = self.line_end(start);
+            let line = &self.chars[start..end];
+            let first = line.iter().position(|c| !c.is_whitespace());
+            self.pos = (end + 1).min(self.chars.len());
+            let Some(first) = first else { continue };
+            if line[first] == '%' {
+                continue;
+            }
+            if !is_field_start(&line[first..]) {
+                return self.err(
+                    "expected a header field; the tune header must end with K:",
+                    start + first,
+                    end,
+                );
+            }
+            let v0 = start + first + 2;
+            let value = self.field_value(v0, end);
+            match line[first] {
+                'T' if score.title.is_none() => score.title = Some(value),
+                'M' => {
+                    score.meter = parse_meter(&value)
+                        .ok_or(())
+                        .or_else(|_| self.err(format!("unsupported meter `{value}`"), v0, end))?
+                }
+                'L' => {
+                    unit = Some(
+                        parse_frac(&value)
+                            .ok_or(())
+                            .or_else(|_| self.err(format!("bad unit length `{value}`"), v0, end))?,
+                    )
+                }
+                'Q' => tempo_src = Some((value, v0, end)),
+                'K' => {
+                    score.key = parse_key(&value).or_else(|m| self.err(m, v0, end))?;
+                    has_key = true;
+                    break;
+                }
+                'V' => {
+                    return self.err("multiple voices are not supported yet", start + first, end);
+                }
+                _ => {}
+            }
+        }
+        if !has_key {
+            return self.err("missing K: field", 0, self.chars.len());
+        }
+
+        let m = score.meter;
+        self.unit = unit.unwrap_or(if 4 * m.num < 3 * m.den {
+            Frac::new(1, 16)
+        } else {
+            Frac::new(1, 8)
+        });
+        self.key = score.key.clone();
+        if let Some((q, s, e)) = tempo_src {
+            score.tempo = Some(
+                parse_tempo(&q, self.unit)
+                    .ok_or(())
+                    .or_else(|_| self.err(format!("unsupported tempo `{q}`"), s, e))?,
+            );
+        }
+
+        // ---- body ----
+        self.body()?;
+        score.events = self.events;
+        Ok(score)
+    }
+
+    fn at_line_start(&self) -> bool {
+        self.pos == 0 || self.chars[self.pos - 1] == '\n'
+    }
+
+    fn skip_to(&mut self, close: char, what: &str) -> Result<(), ParseError> {
+        let start = self.pos;
+        self.pos += 1;
+        while let Some(c) = self.peek() {
+            self.pos += 1;
+            if c == close {
+                return Ok(());
+            }
+        }
+        self.err(format!("unterminated {what}"), start, start + 1)
+    }
+
+    fn body(&mut self) -> Result<(), ParseError> {
+        while let Some(c) = self.peek() {
+            let start = self.pos;
+            if self.at_line_start() && is_field_start(&self.chars[self.pos..]) {
+                let end = self.line_end(start);
+                if "MLKQVPUm".contains(c) {
+                    return self.err(
+                        format!("`{c}:` inside the tune is not supported yet"),
+                        start,
+                        end,
+                    );
+                }
+                self.pos = end;
+                continue;
+            }
+            match c {
+                c if c.is_whitespace() => self.pos += 1,
+                '%' => self.pos = self.line_end(start),
+                '\\' | '`' | ')' | '.' | '~' | 'H' | 'L' | 'M' | 'O' | 'P' | 'S' | 'T' | 'u'
+                | 'v' => self.pos += 1,
+                '"' => self.skip_to('"', "annotation")?,
+                '!' => self.skip_to('!', "decoration")?,
+                '+' => self.skip_to('+', "decoration")?,
+                '{' => self.skip_to('}', "grace notes")?,
+                '(' => {
+                    if self.peek_at(1).is_some_and(|d| d.is_ascii_digit()) {
+                        return self.err("tuplets are not supported yet", start, start + 2);
+                    }
+                    self.pos += 1;
+                }
+                '|' | ':' => self.bar()?,
+                '[' => match self.peek_at(1) {
+                    Some('|') => self.bar()?,
+                    Some(d) if d.is_ascii_digit() => {
+                        return self.err("variant endings are not supported yet", start, start + 2);
+                    }
+                    Some(l) if l.is_ascii_alphabetic() && self.peek_at(2) == Some(':') => {
+                        return self.err("inline fields are not supported yet", start, start + 3);
+                    }
+                    _ => self.chord()?,
+                },
+                '^' | '_' | '=' | 'A'..='G' | 'a'..='g' => {
+                    let (pitch, dur, tie) = self.note()?;
+                    let dur = self.apply_broken(dur);
+                    self.events.push(Event::Note {
+                        pitch,
+                        dur,
+                        tie,
+                        span: self.span(start, self.pos),
+                    });
+                    self.broken_rhythm()?;
+                }
+                'z' | 'x' => {
+                    self.pos += 1;
+                    let dur = self.length()?;
+                    let dur = self.apply_broken(self.unit.mul(dur));
+                    self.events.push(Event::Rest {
+                        dur,
+                        span: self.span(start, self.pos),
+                    });
+                    self.broken_rhythm()?;
+                }
+                'Z' | 'X' => {
+                    return self.err(
+                        "multi-measure rests are not supported yet",
+                        start,
+                        start + 1,
+                    );
+                }
+                _ => return self.err(format!("unexpected `{c}`"), start, start + 1),
+            }
+        }
+        if let Some(_f) = self.pending_broken {
+            let n = self.chars.len();
+            return self.err(
+                "broken rhythm needs a following note",
+                n.saturating_sub(1),
+                n,
+            );
+        }
+        Ok(())
+    }
+
+    fn bar(&mut self) -> Result<(), ParseError> {
+        let start = self.pos;
+        let two: String = self.chars[self.pos..(self.pos + 2).min(self.chars.len())]
+            .iter()
+            .collect();
+        let (bar, len) = match two.as_str() {
+            "::" => (BarKind::RepeatBoth, 2),
+            ":|" => (BarKind::RepeatEnd, 2),
+            "|:" => (BarKind::RepeatStart, 2),
+            "||" => (BarKind::Double, 2),
+            "|]" => (BarKind::End, 2),
+            "[|" => (BarKind::Start, 2),
+            _ if two.starts_with('|') => (BarKind::Single, 1),
+            _ => return self.err("stray `:`", start, start + 1),
+        };
+        self.pos += len;
+        if self.peek().is_some_and(|d| d.is_ascii_digit()) {
+            return self.err("variant endings are not supported yet", start, self.pos + 1);
+        }
+        self.measure_acc.clear();
+        self.events.push(Event::Bar {
+            bar,
+            span: self.span(start, self.pos),
+        });
+        Ok(())
+    }
+
+    /// Accidentals, letter, octave marks, length, tie.
+    fn note(&mut self) -> Result<(Pitch, Frac, bool), ParseError> {
+        let start = self.pos;
+        let mut explicit: Option<i8> = None;
+        while let Some(c @ ('^' | '_' | '=')) = self.peek() {
+            let a = explicit.unwrap_or(0);
+            explicit = Some(match c {
+                '^' => a + 1,
+                '_' => a - 1,
+                _ => 0,
+            });
+            self.pos += 1;
+        }
+        let Some(letter) = self.peek().filter(|c| matches!(c, 'A'..='G' | 'a'..='g')) else {
+            return self.err("accidental must be followed by a note", start, self.pos + 1);
+        };
+        self.pos += 1;
+        let step = Step::from_letter(letter).unwrap();
+        let mut octave: i8 = if letter.is_ascii_uppercase() { 4 } else { 5 };
+        while let Some(c @ ('\'' | ',')) = self.peek() {
+            octave += if c == '\'' { 1 } else { -1 };
+            self.pos += 1;
+        }
+        let alter = match explicit {
+            Some(a) => {
+                self.measure_acc.insert((step, octave), a);
+                a
+            }
+            None => self
+                .measure_acc
+                .get(&(step, octave))
+                .copied()
+                .unwrap_or_else(|| self.key.alter_for(step)),
+        };
+        let dur = self.unit.mul(self.length()?);
+        let tie = self.tie();
+        Ok((
+            Pitch {
+                step,
+                alter,
+                octave,
+            },
+            dur,
+            tie,
+        ))
+    }
+
+    fn tie(&mut self) -> bool {
+        if self.peek() == Some('-') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn chord(&mut self) -> Result<(), ParseError> {
+        let start = self.pos;
+        self.pos += 1;
+        let mut pitches = Vec::new();
+        let mut inner: Option<Frac> = None;
+        let mut tie = false;
+        loop {
+            match self.peek() {
+                Some(']') => {
+                    self.pos += 1;
+                    break;
+                }
+                Some(c) if c.is_whitespace() => self.pos += 1,
+                Some('^' | '_' | '=' | 'A'..='G' | 'a'..='g') => {
+                    let (p, d, t) = self.note()?;
+                    inner.get_or_insert(d);
+                    tie |= t;
+                    pitches.push(p);
+                }
+                Some(c) => {
+                    return self.err(format!("unexpected `{c}` in chord"), self.pos, self.pos + 1);
+                }
+                None => return self.err("unterminated chord", start, start + 1),
+            }
+        }
+        let Some(inner) = inner else {
+            return self.err("empty chord", start, self.pos);
+        };
+        let len = self.length()?;
+        let dur = self.apply_broken(inner.mul(len));
+        tie |= self.tie();
+        self.events.push(Event::Chord {
+            pitches,
+            dur,
+            tie,
+            span: self.span(start, self.pos),
+        });
+        self.broken_rhythm()
+    }
+
+    fn digits(&mut self) -> Option<u32> {
+        let start = self.pos;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        (self.pos > start).then(|| {
+            self.chars[start..self.pos]
+                .iter()
+                .collect::<String>()
+                .parse()
+                .unwrap_or(u32::MAX)
+        })
+    }
+
+    /// Length multiplier: `2`, `/`, `//`, `/4`, `3/2` …
+    fn length(&mut self) -> Result<Frac, ParseError> {
+        let start = self.pos;
+        let num = self.digits().unwrap_or(1);
+        let mut den = 1u32;
+        while self.peek() == Some('/') {
+            self.pos += 1;
+            den = den.saturating_mul(self.digits().unwrap_or(2));
+        }
+        if num == 0 || num > 4096 || den > 4096 {
+            return self.err("unsupported note length", start, self.pos);
+        }
+        Ok(Frac::new(num, den))
+    }
+
+    /// `>` / `<` after a note: lengthen/shorten it and leave the opposite
+    /// factor for the next note.
+    fn broken_rhythm(&mut self) -> Result<(), ParseError> {
+        let start = self.pos;
+        let Some(c @ ('>' | '<')) = self.peek() else {
+            return Ok(());
+        };
+        let mut n = 0u32;
+        while self.peek() == Some(c) {
+            n += 1;
+            self.pos += 1;
+        }
+        if n > 3 {
+            return self.err("too many broken-rhythm marks", start, self.pos);
+        }
+        // `>` × n: this note gets 2 - 1/2^n, the next 1/2^n.
+        let short = Frac::new(1, 1 << n);
+        let long = Frac::new((2 << n) - 1, 1 << n);
+        let (this, next) = if c == '>' {
+            (long, short)
+        } else {
+            (short, long)
+        };
+        let last = self.events.last_mut().unwrap();
+        match last {
+            Event::Note { dur, .. } | Event::Chord { dur, .. } | Event::Rest { dur, .. } => {
+                *dur = dur.mul(this)
+            }
+            Event::Bar { .. } => unreachable!(),
+        }
+        self.pending_broken = Some(next);
+        Ok(())
+    }
+
+    fn apply_broken(&mut self, dur: Frac) -> Frac {
+        match self.pending_broken.take() {
+            Some(f) => dur.mul(f),
+            None => dur,
+        }
+    }
+}
+
+pub(crate) fn parse_frac(s: &str) -> Option<Frac> {
+    let (a, b) = s.trim().split_once('/')?;
+    let (a, b): (u32, u32) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+    (a > 0 && b > 0).then(|| Frac::new(a, b))
+}
+
+fn parse_meter(s: &str) -> Option<Meter> {
+    match s.trim() {
+        "C" => Some(Meter { num: 4, den: 4 }),
+        "C|" => Some(Meter { num: 2, den: 2 }),
+        "none" | "" => Some(Meter { num: 4, den: 4 }),
+        v => {
+            let (a, b) = v.split_once('/')?;
+            let (num, den) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+            (num > 0 && den > 0).then_some(Meter { num, den })
+        }
+    }
+}
+
+/// `1/4=120`, `"Allegro" 3/8=60`, or the legacy bare `120` (beat = unit).
+fn parse_tempo(s: &str, unit: Frac) -> Option<Tempo> {
+    let mut rest = s.to_string();
+    while let Some(a) = rest.find('"') {
+        let b = rest[a + 1..].find('"')? + a + 1;
+        rest.replace_range(a..=b, "");
+    }
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    match rest.split_once('=') {
+        Some((beat, bpm)) => {
+            let beat = parse_frac(beat)?;
+            Some(Tempo {
+                beat,
+                bpm: bpm.trim().parse().ok()?,
+            })
+        }
+        None => Some(Tempo {
+            beat: unit,
+            bpm: rest.parse().ok()?,
+        }),
+    }
+}
+
+fn parse_key(s: &str) -> Result<Key, String> {
+    let mut words = s.split_whitespace();
+    let Some(first) = words.next() else {
+        return Ok(Key {
+            tonic: Step::C,
+            alter: 0,
+            mode: Mode::Major,
+        });
+    };
+    for w in words {
+        if !w.contains('=') {
+            return Err(format!("unsupported key modifier `{w}`"));
+        }
+    }
+    if first.eq_ignore_ascii_case("none") {
+        return Ok(Key {
+            tonic: Step::C,
+            alter: 0,
+            mode: Mode::Major,
+        });
+    }
+    let mut chars = first.chars();
+    let tonic = chars
+        .next()
+        .filter(|c| c.is_ascii_uppercase())
+        .and_then(Step::from_letter)
+        .ok_or_else(|| format!("unsupported key `{first}`"))?;
+    let rest: String = chars.collect();
+    let (alter, mode_str) = match rest.chars().next() {
+        Some('#') => (1, &rest[1..]),
+        Some('b') => (-1, &rest[1..]),
+        _ => (0, rest.as_str()),
+    };
+    let m = mode_str.to_ascii_lowercase();
+    let mode = match m.as_str() {
+        "" => Mode::Major,
+        "m" => Mode::Minor,
+        _ => match m.get(..3) {
+            Some("maj") => Mode::Major,
+            Some("min") => Mode::Minor,
+            Some("ion") => Mode::Ionian,
+            Some("dor") => Mode::Dorian,
+            Some("phr") => Mode::Phrygian,
+            Some("lyd") => Mode::Lydian,
+            Some("mix") => Mode::Mixolydian,
+            Some("aeo") => Mode::Aeolian,
+            Some("loc") => Mode::Locrian,
+            _ => return Err(format!("unsupported mode `{mode_str}`")),
+        },
+    };
+    Ok(Key { tonic, alter, mode })
+}
