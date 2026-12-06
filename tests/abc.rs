@@ -3,7 +3,12 @@ use scores::ir::*;
 
 fn zero_spans(mut s: Score) -> Score {
     let z = Span { start: 0, end: 0 };
-    for e in &mut s.events {
+    for e in s
+        .parts
+        .iter_mut()
+        .flat_map(|p| &mut p.voices)
+        .flat_map(|v| &mut v.events)
+    {
         match e {
             Event::Note { span, .. }
             | Event::Chord { span, .. }
@@ -23,8 +28,12 @@ fn round_trip(src: &str) -> Score {
     a
 }
 
+fn events(s: &Score) -> &[Event] {
+    &s.parts[0].voices[0].events
+}
+
 fn notes(s: &Score) -> Vec<(i32, Frac)> {
-    s.events
+    events(s)
         .iter()
         .filter_map(|e| match e {
             Event::Note { pitch, dur, .. } => Some((pitch.midi(), *dur)),
@@ -72,7 +81,7 @@ fn flats_and_modes() {
 #[test]
 fn lengths_chords_ties_broken() {
     let s = round_trip("X:1\nM:3/4\nL:1/8\nK:G\nA3/2B/ [GBd]2- [GBd] | A>B c<d e//e//e/ |]\n");
-    let ev = &s.events;
+    let ev = events(&s);
     match &ev[2] {
         Event::Chord {
             pitches, dur, tie, ..
@@ -112,7 +121,7 @@ fn errors_point_at_source() {
 fn spans_are_utf16() {
     let src = "X:1\nT:小星星\nK:C\nC D|]";
     let s = abc::parse(src).unwrap();
-    let Event::Note { span, .. } = &s.events[1] else {
+    let Event::Note { span, .. } = &events(&s)[1] else {
         panic!()
     };
     let u16: Vec<u16> = src.encode_utf16().collect();
@@ -125,7 +134,7 @@ fn spans_are_utf16() {
 #[test]
 fn ir_json_shape() {
     let s = abc::parse("X:1\nK:C\n^c/|]").unwrap();
-    let v = serde_json::to_value(&s.events[0]).unwrap();
+    let v = serde_json::to_value(&events(&s)[0]).unwrap();
     assert_eq!(v["kind"], "note");
     assert_eq!(v["pitch"]["step"], "C");
     assert_eq!(v["pitch"]["alter"], 1);

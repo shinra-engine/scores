@@ -83,13 +83,61 @@ ir_type! {
         Bar { bar: BarKind, span: Span },
     }
 
+    /// General MIDI instrument: the one numbering ABC (`%%MIDI program`),
+    /// MusicXML (`<midi-instrument>`), MIDI files and soundfonts all share.
+    #[serde(rename_all = "camelCase")]
+    #[derive(Copy, Eq, Hash)]
+    pub struct Instrument {
+        /// GM program 0–127 (0 = Acoustic Grand Piano).
+        pub program: u8,
+        /// MIDI channel 10: pitches are drum sounds, not notes.
+        pub percussion: bool,
+    }
+
+    /// One line of events in time order.
+    #[serde(rename_all = "camelCase")]
+    pub struct Voice {
+        pub events: Vec<Event>,
+    }
+
+    /// One instrument's staff (or staves) in the full score.
+    #[serde(rename_all = "camelCase")]
+    pub struct Part {
+        pub id: String,
+        pub name: Option<String>,
+        pub instrument: Instrument,
+        pub voices: Vec<Voice>,
+    }
+
+    /// The full score: every part shares the meter, key and tempo.
     #[serde(rename_all = "camelCase")]
     pub struct Score {
         pub title: Option<String>,
         pub meter: Meter,
         pub key: Key,
         pub tempo: Option<Tempo>,
-        pub events: Vec<Event>,
+        pub parts: Vec<Part>,
+    }
+
+    /// A sounding note on the playback timeline, in seconds. Tied notes are
+    /// merged and repeats are expanded. `part`/`voice`/`event` index the IR.
+    #[serde(rename_all = "camelCase")]
+    pub struct ScheduledNote {
+        pub part: u32,
+        pub voice: u32,
+        pub event: u32,
+        pub midi: i32,
+        pub start: f64,
+        pub dur: f64,
+        pub velocity: u8,
+    }
+
+    #[serde(rename_all = "camelCase")]
+    pub struct Schedule {
+        /// Sorted by start time.
+        pub notes: Vec<ScheduledNote>,
+        /// End of the last note, in seconds.
+        pub duration: f64,
     }
 
     /// A front-end error with the source range it points at.
@@ -164,6 +212,45 @@ impl Step {
 }
 
 impl Pitch {
+    /// Spell a MIDI note number, with sharps or flats.
+    pub fn from_midi(midi: i32, flats: bool) -> Pitch {
+        const SHARP: [(Step, i8); 12] = [
+            (Step::C, 0),
+            (Step::C, 1),
+            (Step::D, 0),
+            (Step::D, 1),
+            (Step::E, 0),
+            (Step::F, 0),
+            (Step::F, 1),
+            (Step::G, 0),
+            (Step::G, 1),
+            (Step::A, 0),
+            (Step::A, 1),
+            (Step::B, 0),
+        ];
+        const FLAT: [(Step, i8); 12] = [
+            (Step::C, 0),
+            (Step::D, -1),
+            (Step::D, 0),
+            (Step::E, -1),
+            (Step::E, 0),
+            (Step::F, 0),
+            (Step::G, -1),
+            (Step::G, 0),
+            (Step::A, -1),
+            (Step::A, 0),
+            (Step::B, -1),
+            (Step::B, 0),
+        ];
+        let pc = midi.rem_euclid(12) as usize;
+        let (step, alter) = if flats { FLAT[pc] } else { SHARP[pc] };
+        Pitch {
+            step,
+            alter,
+            octave: (midi.div_euclid(12) - 1) as i8,
+        }
+    }
+
     /// MIDI note number (C4 = 60, A4 = 69).
     pub fn midi(&self) -> i32 {
         (self.octave as i32 + 1) * 12 + self.step.semitone() + self.alter as i32
@@ -214,6 +301,48 @@ impl Key {
     }
 }
 
+impl Key {
+    /// Key from a signature (`fifths` sharps, negative = flats) and mode.
+    pub fn from_fifths(fifths: i32, minor: bool) -> Key {
+        let mode = if minor { Mode::Minor } else { Mode::Major };
+        // Tonic of the major key on the circle of fifths, then shift for the mode.
+        let t = fifths - mode.fifths_offset();
+        let step = [
+            Step::F,
+            Step::C,
+            Step::G,
+            Step::D,
+            Step::A,
+            Step::E,
+            Step::B,
+        ][(t + 1).rem_euclid(7) as usize];
+        let alter = (t + 1).div_euclid(7) as i8;
+        Key {
+            tonic: step,
+            alter,
+            mode,
+        }
+    }
+}
+
+impl Instrument {
+    pub const PIANO: Instrument = Instrument {
+        program: 0,
+        percussion: false,
+    };
+}
+
+impl Part {
+    pub fn new(id: impl Into<String>) -> Part {
+        Part {
+            id: id.into(),
+            name: None,
+            instrument: Instrument::PIANO,
+            voices: vec![Voice { events: Vec::new() }],
+        }
+    }
+}
+
 impl Default for Score {
     fn default() -> Self {
         Score {
@@ -225,7 +354,7 @@ impl Default for Score {
                 mode: Mode::Major,
             },
             tempo: None,
-            events: Vec::new(),
+            parts: Vec::new(),
         }
     }
 }

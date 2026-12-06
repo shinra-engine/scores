@@ -1,0 +1,255 @@
+use scores::ir::*;
+use scores::{abc, midi, schedule};
+
+const ENSEMBLE: &str = r#"X:1
+T:Ensemble
+M:4/4
+L:1/8
+Q:1/4=120
+V:fl name="Flute"
+V:vc name="Cello"
+V:dr name="Drums"
+K:G
+V:fl
+%%MIDI program 73
+|: d2 B2 G2 B2 | d4- d4 :|
+V:vc
+%%MIDI program 42
+|: G,,8 | D,,8 :|
+[V:dr]
+%%MIDI channel 10
+|: C,,2 ^F,,2 D,,2 ^F,,2 | C,,2 ^F,,2 D,,2 ^F,,2 :|
+"#;
+
+fn strip(mut s: Score) -> Score {
+    for e in s
+        .parts
+        .iter_mut()
+        .flat_map(|p| &mut p.voices)
+        .flat_map(|v| &mut v.events)
+    {
+        match e {
+            Event::Note { span, .. }
+            | Event::Chord { span, .. }
+            | Event::Rest { span, .. }
+            | Event::Bar { span, .. } => *span = Span { start: 0, end: 0 },
+        }
+    }
+    s
+}
+
+#[test]
+fn voices_become_parts_with_instruments() {
+    let s = abc::parse(ENSEMBLE).unwrap();
+    let names: Vec<_> = s
+        .parts
+        .iter()
+        .map(|p| (p.id.as_str(), p.name.as_deref().unwrap(), p.instrument))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (
+                "fl",
+                "Flute",
+                Instrument {
+                    program: 73,
+                    percussion: false
+                }
+            ),
+            (
+                "vc",
+                "Cello",
+                Instrument {
+                    program: 42,
+                    percussion: false
+                }
+            ),
+            (
+                "dr",
+                "Drums",
+                Instrument {
+                    program: 0,
+                    percussion: true
+                }
+            ),
+        ]
+    );
+    // G major from K: applies to every voice: ^F,, stays F#, d B G plain.
+    assert!(s.parts.iter().all(|p| p.voices.len() == 1));
+}
+
+#[test]
+fn multi_part_round_trip() {
+    let a = abc::parse(ENSEMBLE).unwrap();
+    let text = abc::emit(&a);
+    let b = abc::parse(&text).unwrap_or_else(|e| panic!("{e:?}\n{text}"));
+    assert_eq!(strip(a), strip(b), "{text}");
+    assert!(text.contains("V:fl name=\"Flute\""));
+    assert!(text.contains("%%MIDI program 42"));
+    assert!(text.contains("%%MIDI channel 10"));
+}
+
+#[test]
+fn extra_voices_of_one_part() {
+    let src = "X:1\nV:pf name=\"Piano\"\nV:pf_v2\nK:C\nV:pf\nc4 e4|]\nV:pf_v2\nC8|]\n";
+    let s = abc::parse(src).unwrap();
+    assert_eq!(s.parts.len(), 1);
+    assert_eq!(s.parts[0].voices.len(), 2);
+    let again = abc::parse(&abc::emit(&s)).unwrap();
+    assert_eq!(strip(s), strip(again));
+}
+
+#[test]
+fn schedule_lines_parts_up_with_ties_and_repeats() {
+    let s = abc::parse(ENSEMBLE).unwrap();
+    let sch = schedule::schedule(&s);
+    // Quarter = 120 -> a whole note is 2 s; each part plays 2 bars twice = 8 s.
+    assert!((sch.duration - 8.0).abs() < 1e-9, "{}", sch.duration);
+    let flute: Vec<_> = sch.notes.iter().filter(|n| n.part == 0).collect();
+    // d2 B2 G2 B2 + tied d4-d4 = 5 notes per pass, twice.
+    assert_eq!(flute.len(), 10);
+    let tied = flute.iter().find(|n| (n.start - 2.0).abs() < 1e-9).unwrap();
+    assert_eq!(tied.midi, 74);
+    assert!((tied.dur - 2.0).abs() < 1e-9);
+    // Second pass starts at 4 s in every part.
+    for p in 0..3 {
+        assert!(
+            sch.notes
+                .iter()
+                .any(|n| n.part == p && (n.start - 4.0).abs() < 1e-9)
+        );
+    }
+    assert!(sch.notes.windows(2).all(|w| w[0].start <= w[1].start));
+}
+
+// ---- MIDI ----
+
+fn vlq(mut v: u32, out: &mut Vec<u8>) {
+    let mut bytes = vec![(v & 0x7f) as u8];
+    v >>= 7;
+    while v > 0 {
+        bytes.push((v & 0x7f) as u8 | 0x80);
+        v >>= 7;
+    }
+    out.extend(bytes.iter().rev());
+}
+
+fn track(events: &[(u32, &[u8])]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (delta, ev) in events {
+        vlq(*delta, &mut body);
+        body.extend_from_slice(ev);
+    }
+    body.extend_from_slice(&[0, 0xff, 0x2f, 0]);
+    let mut t = b"MTrk".to_vec();
+    t.extend((body.len() as u32).to_be_bytes());
+    t.extend(body);
+    t
+}
+
+/// 480 ticks per quarter, 3/4: a tempo track, a violin track (C5 for a bar,
+/// then Bb4 for two beats) and a drum track (kick, snare).
+fn sample_midi() -> Vec<u8> {
+    let tempo = track(&[
+        (0, &[0xff, 0x51, 3, 0x07, 0xa1, 0x20]), // 500000 us = 120 bpm
+        (0, &[0xff, 0x58, 4, 3, 2, 24, 8]),      // 3/4
+        (0, &[0xff, 0x59, 2, 0xff, 0]),          // F major (1 flat)
+    ]);
+    let violin = track(&[
+        (0, &[0xff, 0x03, 6, b'V', b'i', b'o', b'l', b'i', b'n']),
+        (0, &[0xc0, 40]),
+        (0, &[0x90, 72, 90]),
+        (1440, &[0x80, 72, 0]),
+        (0, &[0x90, 70, 90]), // Bb4 for 2 beats
+        (960, &[0x80, 70, 0]),
+    ]);
+    let drums = track(&[
+        (0, &[0x99, 36, 100]),
+        (480, &[0x89, 36, 0]),
+        (0, &[0x99, 38, 100]),
+        (480, &[0x89, 38, 0]),
+    ]);
+    let mut f = b"MThd".to_vec();
+    f.extend([0, 0, 0, 6, 0, 1, 0, 3, 0x01, 0xe0]);
+    f.extend(tempo);
+    f.extend(violin);
+    f.extend(drums);
+    f
+}
+
+#[test]
+fn midi_tracks_become_parts() {
+    let s = midi::parse(&sample_midi(), 16).unwrap();
+    assert_eq!(s.meter, Meter { num: 3, den: 4 });
+    assert_eq!(
+        s.tempo,
+        Some(Tempo {
+            beat: Frac::new(1, 4),
+            bpm: 120
+        })
+    );
+    assert_eq!(s.key.fifths(), -1);
+    assert_eq!(s.parts.len(), 2);
+    let violin = &s.parts[0];
+    assert_eq!(violin.name.as_deref(), Some("Violin"));
+    assert_eq!(
+        violin.instrument,
+        Instrument {
+            program: 40,
+            percussion: false
+        }
+    );
+    let drums = &s.parts[1];
+    assert!(drums.instrument.percussion);
+
+    // 3/4: C5 fills bar 1; Bb4 takes two beats of bar 2, then a rest pads it.
+    let ev = &violin.voices[0].events;
+    let Event::Note { pitch, dur, .. } = &ev[0] else {
+        panic!("{ev:?}")
+    };
+    assert_eq!((pitch.midi(), *dur), (72, Frac::new(3, 4)));
+    assert!(matches!(ev[1], Event::Bar { .. }));
+    let Event::Note { pitch, .. } = &ev[2] else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(
+        (pitch.step, pitch.alter),
+        (Step::B, -1),
+        "flat key spells Bb"
+    );
+    assert!(matches!(
+        ev.last(),
+        Some(Event::Bar {
+            bar: BarKind::End,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn midi_notes_crossing_a_bar_are_tied() {
+    // Shift the Bb so it starts on beat 3 of bar 1 and lasts 2 beats.
+    let mut m = sample_midi();
+    // Replace C5's 1440-tick length with 960: bytes 0x8b 0x20 -> 0x87 0x40.
+    let i = m.windows(3).position(|w| w == [0x8b, 0x20, 0x80]).unwrap();
+    m[i] = 0x87;
+    m[i + 1] = 0x40;
+    let s = midi::parse(&m, 16).unwrap();
+    let ev = &s.parts[0].voices[0].events;
+    let tied: Vec<_> = ev
+        .iter()
+        .filter(|e| matches!(e, Event::Note { tie: true, .. }))
+        .collect();
+    assert_eq!(tied.len(), 1, "{ev:?}");
+    // Through ABC and back: same IR.
+    let text = abc::emit(&s);
+    let again = abc::parse(&text).unwrap_or_else(|e| panic!("{e:?}\n{text}"));
+    assert_eq!(strip(s), strip(again), "{text}");
+}
+
+#[test]
+fn midi_errors() {
+    assert!(midi::parse(b"not midi", 16).is_err());
+    assert!(midi::parse(&sample_midi(), 5).is_err());
+}

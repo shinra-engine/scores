@@ -5,7 +5,10 @@
 //! JavaScript (see `src/wasm.rs`).
 
 pub mod abc;
+pub mod gm;
 pub mod ir;
+pub mod midi;
+pub mod schedule;
 
 #[cfg(feature = "wasm")]
 mod wasm;

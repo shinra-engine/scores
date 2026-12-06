@@ -1,11 +1,16 @@
 //! ABC front end: source text -> Score IR.
 //!
-//! Supported (v0.1): header fields X T M L Q K; one voice; notes with
-//! accidentals, octave marks and lengths; rests; chords; ties; broken rhythm
-//! (`>` `<`); bar lines and repeats. Decorations, chord symbols, slurs, grace
-//! notes and lyric lines are skipped. Anything that would change the music in
-//! a way the IR cannot hold yet (tuplets, inline fields, variant endings,
-//! mid-tune M/L/K/Q, more voices) is a `ParseError` rather than silently wrong.
+//! Supported: header fields X T M L Q K; voices (`V:` lines and `[V:…]`,
+//! `name="…"`), instruments (`%%MIDI program N`, `%%MIDI channel 10` for
+//! drums); notes with accidentals, octave marks and lengths; rests; chords;
+//! ties; broken rhythm (`>` `<`); bar lines and repeats. Decorations, chord
+//! symbols, slurs, grace notes and lyric lines are skipped. Anything that would
+//! change the music in a way the IR cannot hold yet (tuplets, other inline
+//! fields, variant endings, mid-tune M/L/K/Q) is a `ParseError` rather than
+//! silently wrong.
+//!
+//! Each voice id is a part. Ids `X_v2`, `X_v3` … are extra voices of part `X`
+//! (the convention the emitter writes for multi-voice parts).
 
 use std::collections::HashMap;
 use std::ops::Mul;
@@ -24,7 +29,9 @@ struct Parser {
     unit: Frac,
     key: Key,
     measure_acc: HashMap<(Step, i8), i8>,
-    events: Vec<Event>,
+    parts: Vec<Part>,
+    /// Current (part, voice).
+    cur: Option<(usize, usize)>,
     /// Length factor a preceding `>`/`<` left for the next note.
     pending_broken: Option<Frac>,
 }
@@ -54,7 +61,8 @@ impl Parser {
                 mode: Mode::Major,
             },
             measure_acc: HashMap::new(),
-            events: Vec::new(),
+            parts: Vec::new(),
+            cur: None,
             pending_broken: None,
         }
     }
@@ -71,6 +79,87 @@ impl Parser {
             message: msg.into(),
             span: self.span(start, end.max(start + 1).min(self.chars.len())),
         })
+    }
+
+    /// Part and voice for an ABC voice id, created on first use.
+    fn slot(&mut self, id: &str) -> (usize, usize) {
+        let (base, n) = match id.rsplit_once("_v") {
+            Some((b, n)) if !b.is_empty() => match n.parse::<usize>() {
+                Ok(n) if n >= 2 => (b, n - 1),
+                _ => (id, 0),
+            },
+            _ => (id, 0),
+        };
+        let p = match self.parts.iter().position(|p| p.id == base) {
+            Some(p) => p,
+            None => {
+                self.parts.push(Part::new(base));
+                self.parts.len() - 1
+            }
+        };
+        let voices = &mut self.parts[p].voices;
+        while voices.len() <= n {
+            voices.push(Voice { events: Vec::new() });
+        }
+        (p, n)
+    }
+
+    fn current(&mut self) -> (usize, usize) {
+        match self.cur {
+            Some(c) => c,
+            None => {
+                let c = self.slot("1");
+                self.cur = Some(c);
+                c
+            }
+        }
+    }
+
+    fn events(&mut self) -> &mut Vec<Event> {
+        let (p, v) = self.current();
+        &mut self.parts[p].voices[v].events
+    }
+
+    /// `V:id name="…" clef=…` (the text after `V:`).
+    fn voice_field(&mut self, value: &str, start: usize, end: usize) -> Result<(), ParseError> {
+        if self.pending_broken.is_some() {
+            return self.err(
+                "broken rhythm needs a following note in the same voice",
+                start,
+                end,
+            );
+        }
+        let mut words = value.split_whitespace();
+        let Some(id) = words.next() else {
+            return self.err("V: needs a voice id", start, end);
+        };
+        let slot = self.slot(id);
+        self.cur = Some(slot);
+        self.measure_acc.clear();
+        if let Some(name) = attr(value, "name").or_else(|| attr(value, "nm")) {
+            self.parts[slot.0].name = Some(name);
+        }
+        Ok(())
+    }
+
+    /// `%%MIDI program [channel] N` / `%%MIDI channel N` for the current part.
+    fn midi_directive(&mut self, line: &str, start: usize, end: usize) -> Result<(), ParseError> {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let last = words.last().and_then(|w| w.parse::<u32>().ok());
+        let (p, _) = self.current();
+        match (words.get(1).copied(), last) {
+            (Some("program"), Some(n)) if n < 128 => self.parts[p].instrument.program = n as u8,
+            (Some("channel"), Some(n)) => self.parts[p].instrument.percussion = n == 10,
+            (Some("program" | "channel"), _) => {
+                return self.err(format!("bad `{line}`"), start, end);
+            }
+            _ => {} // other %%MIDI directives do not change the IR
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, e: Event) {
+        self.events().push(e);
     }
 
     fn peek(&self) -> Option<char> {
@@ -108,6 +197,11 @@ impl Parser {
             let first = line.iter().position(|c| !c.is_whitespace());
             self.pos = (end + 1).min(self.chars.len());
             let Some(first) = first else { continue };
+            let text: String = line[first..].iter().collect();
+            if text.starts_with("%%MIDI") {
+                self.midi_directive(&text[2..], start, end)?;
+                continue;
+            }
             if line[first] == '%' {
                 continue;
             }
@@ -140,9 +234,7 @@ impl Parser {
                     has_key = true;
                     break;
                 }
-                'V' => {
-                    return self.err("multiple voices are not supported yet", start + first, end);
-                }
+                'V' => self.voice_field(&value, v0, end)?,
                 _ => {}
             }
         }
@@ -165,9 +257,13 @@ impl Parser {
             );
         }
 
-        // ---- body ----
+        // ---- body ---- (music before any V: goes to the first declared voice)
+        if !self.parts.is_empty() {
+            self.cur = Some((0, 0));
+        }
         self.body()?;
-        score.events = self.events;
+        self.current();
+        score.parts = self.parts;
         Ok(score)
     }
 
@@ -192,7 +288,13 @@ impl Parser {
             let start = self.pos;
             if self.at_line_start() && is_field_start(&self.chars[self.pos..]) {
                 let end = self.line_end(start);
-                if "MLKQVPUm".contains(c) {
+                if c == 'V' {
+                    let value = self.field_value(start + 2, end);
+                    self.voice_field(&value, start + 2, end)?;
+                    self.pos = end;
+                    continue;
+                }
+                if "MLKQPUm".contains(c) {
                     return self.err(
                         format!("`{c}:` inside the tune is not supported yet"),
                         start,
@@ -204,7 +306,14 @@ impl Parser {
             }
             match c {
                 c if c.is_whitespace() => self.pos += 1,
-                '%' => self.pos = self.line_end(start),
+                '%' => {
+                    let end = self.line_end(start);
+                    let text: String = self.chars[start..end].iter().collect();
+                    if self.at_line_start() && text.starts_with("%%MIDI") {
+                        self.midi_directive(&text[2..], start, end)?;
+                    }
+                    self.pos = end;
+                }
                 '\\' | '`' | ')' | '.' | '~' | 'H' | 'L' | 'M' | 'O' | 'P' | 'S' | 'T' | 'u'
                 | 'v' => self.pos += 1,
                 '"' => self.skip_to('"', "annotation")?,
@@ -223,6 +332,15 @@ impl Parser {
                     Some(d) if d.is_ascii_digit() => {
                         return self.err("variant endings are not supported yet", start, start + 2);
                     }
+                    Some('V') if self.peek_at(2) == Some(':') => {
+                        let Some(close) = self.chars[start..].iter().position(|&c| c == ']') else {
+                            return self.err("unterminated inline field", start, start + 3);
+                        };
+                        let end = start + close;
+                        let value: String = self.chars[start + 3..end].iter().collect();
+                        self.voice_field(value.trim(), start + 3, end)?;
+                        self.pos = end + 1;
+                    }
                     Some(l) if l.is_ascii_alphabetic() && self.peek_at(2) == Some(':') => {
                         return self.err("inline fields are not supported yet", start, start + 3);
                     }
@@ -231,7 +349,7 @@ impl Parser {
                 '^' | '_' | '=' | 'A'..='G' | 'a'..='g' => {
                     let (pitch, dur, tie) = self.note()?;
                     let dur = self.apply_broken(dur);
-                    self.events.push(Event::Note {
+                    self.push(Event::Note {
                         pitch,
                         dur,
                         tie,
@@ -243,7 +361,7 @@ impl Parser {
                     self.pos += 1;
                     let dur = self.length()?;
                     let dur = self.apply_broken(self.unit.mul(dur));
-                    self.events.push(Event::Rest {
+                    self.push(Event::Rest {
                         dur,
                         span: self.span(start, self.pos),
                     });
@@ -290,7 +408,7 @@ impl Parser {
             return self.err("variant endings are not supported yet", start, self.pos + 1);
         }
         self.measure_acc.clear();
-        self.events.push(Event::Bar {
+        self.push(Event::Bar {
             bar,
             span: self.span(start, self.pos),
         });
@@ -384,7 +502,7 @@ impl Parser {
         let len = self.length()?;
         let dur = self.apply_broken(inner.mul(len));
         tie |= self.tie();
-        self.events.push(Event::Chord {
+        self.push(Event::Chord {
             pitches,
             dur,
             tie,
@@ -445,7 +563,7 @@ impl Parser {
         } else {
             (short, long)
         };
-        let last = self.events.last_mut().unwrap();
+        let last = self.events().last_mut().unwrap();
         match last {
             Event::Note { dur, .. } | Event::Chord { dur, .. } | Event::Rest { dur, .. } => {
                 *dur = dur.mul(this)
@@ -560,4 +678,16 @@ fn parse_key(s: &str) -> Result<Key, String> {
         },
     };
     Ok(Key { tonic, alter, mode })
+}
+
+/// `key="value"` (or `key=value`) from a field's attribute list.
+fn attr(value: &str, key: &str) -> Option<String> {
+    let padded = format!(" {value}");
+    let at = padded.find(&format!(" {key}="))?;
+    let rest = &padded[at + key.len() + 2..];
+    let v = match rest.strip_prefix('"') {
+        Some(q) => q.split('"').next().unwrap_or(""),
+        None => rest.split_whitespace().next().unwrap_or(""),
+    };
+    Some(v.to_string())
 }

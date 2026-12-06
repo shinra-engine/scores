@@ -21,6 +21,27 @@ pub fn emit(score: &Score) -> String {
     if let Some(q) = &score.tempo {
         let _ = writeln!(out, "Q:{}/{}={}", q.beat.num, q.beat.den, q.bpm);
     }
+    // A lone default part needs no voice fields, so plain tunes stay plain.
+    let simple = match score.parts.as_slice() {
+        [p] => {
+            p.id == "1"
+                && p.name.is_none()
+                && p.instrument == Instrument::PIANO
+                && p.voices.len() <= 1
+        }
+        _ => false,
+    };
+    if !simple {
+        for part in &score.parts {
+            for v in 0..part.voices.len() {
+                let _ = write!(out, "V:{}", voice_id(part, v));
+                if let (0, Some(name)) = (v, &part.name) {
+                    let _ = write!(out, " name=\"{}\"", name.replace('"', "'"));
+                }
+                out.push('\n');
+            }
+        }
+    }
     let _ = writeln!(out, "K:{}", key_name(&score.key));
 
     // Beam within a beat: compound meters (6/8, 9/8 …) beat in dotted quarters.
@@ -29,24 +50,47 @@ pub fn emit(score: &Score) -> String {
     } else {
         Frac::new(1, m.den)
     };
-    let mut body = Emitter {
-        key: &score.key,
-        unit,
-        acc: HashMap::new(),
-        line: String::new(),
-        pos: Frac::new(0, 1),
-        beat,
-        bars: 0,
-        out: String::new(),
-    };
-    for e in &score.events {
-        body.event(e);
+    for part in &score.parts {
+        for (v, voice) in part.voices.iter().enumerate() {
+            if !simple {
+                let _ = writeln!(out, "V:{}", voice_id(part, v));
+                if v == 0 && part.instrument.program != 0 {
+                    let _ = writeln!(out, "%%MIDI program {}", part.instrument.program);
+                }
+                if v == 0 && part.instrument.percussion {
+                    out.push_str("%%MIDI channel 10\n");
+                }
+            }
+            let mut body = Emitter {
+                key: &score.key,
+                unit,
+                acc: HashMap::new(),
+                line: String::new(),
+                pos: Frac::new(0, 1),
+                beat,
+                bars: 0,
+                out: String::new(),
+            };
+            for e in &voice.events {
+                body.event(e);
+            }
+            if !body.line.trim().is_empty() {
+                body.out.push_str(body.line.trim_end());
+                body.out.push('\n');
+            }
+            out += &body.out;
+        }
     }
-    if !body.line.trim().is_empty() {
-        body.out.push_str(body.line.trim_end());
-        body.out.push('\n');
+    out
+}
+
+/// ABC voice id: the part id, then `id_v2`, `id_v3` … for extra voices.
+fn voice_id(part: &Part, v: usize) -> String {
+    if v == 0 {
+        part.id.clone()
+    } else {
+        format!("{}_v{}", part.id, v + 1)
     }
-    out + &body.out
 }
 
 struct Emitter<'a> {
