@@ -81,7 +81,7 @@ Each release attaches `scores-wasm.tgz`, an npm package built with
 `wasm-bindgen --target web`. Install it straight from the release:
 
 ```sh
-npm install https://github.com/shinra-engine/scores/releases/download/v0.2.1/scores-wasm.tgz
+npm install https://github.com/shinra-engine/scores/releases/download/v0.2.2/scores-wasm.tgz
 ```
 
 ```ts
@@ -124,7 +124,7 @@ cargo run --example mid2abc -- song.mid 16 > song.abc
 Bump `version` in `Cargo.toml`, then push a matching tag:
 
 ```sh
-git tag v0.2.1 && git push origin v0.2.1
+git tag v0.2.2 && git push origin v0.2.2
 ```
 
 CI (`.github/workflows/release.yml`) builds the image, copies `dist/` out of

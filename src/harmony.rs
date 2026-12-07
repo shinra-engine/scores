@@ -439,11 +439,11 @@ fn figured(f: &str) -> Option<(bool, u8)> {
         "43" | "643" => (true, 2),
         "42" | "642" | "2" => (true, 3),
         // `V7(65)`: the seventh named, then its inversion.
-        _ if f.len() > 1 && f.starts_with('7') => {
-            let (s, inv) = figured(&f[1..])?;
+        _ => {
+            let rest = f.strip_prefix('7').filter(|r| !r.is_empty())?;
+            let (s, inv) = figured(rest)?;
             (s || inv == 0, inv)
         }
-        _ => return None,
     })
 }
 

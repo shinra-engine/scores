@@ -96,6 +96,7 @@ ir_type! {
 
     /// One line of events in time order.
     #[serde(rename_all = "camelCase")]
+    #[derive(Default)]
     pub struct Voice {
         pub events: Vec<Event>,
         /// Chord symbols, Roman numerals and text written on the events.
@@ -446,15 +447,6 @@ impl Part {
             name: None,
             instrument: Instrument::PIANO,
             voices: vec![Voice::default()],
-        }
-    }
-}
-
-impl Default for Voice {
-    fn default() -> Self {
-        Voice {
-            events: Vec::new(),
-            harmony: Vec::new(),
         }
     }
 }

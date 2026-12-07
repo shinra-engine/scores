@@ -1,6 +1,6 @@
 [package]
 name = "scores"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "Music notation compiler: ABC, MIDI <-> multi-part Score IR, compiled to WASM"
 license = "MIT"
