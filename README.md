@@ -7,8 +7,9 @@ emit a notation, or a playback schedule, from it.
 
 ```
 ABC      ──parse──▶ ┐                         ┌──▶ ABC
-MIDI     ──parse──▶ ┴──▶  Score IR  ──────────┼──▶ schedule (notes in seconds)
-                        (src/ir.rs)           └──▶ MusicXML (written only)
+MIDI     ──parse──▶ ┴──▶  Score IR  ──────────┼──▶ MIDI
+                        (src/ir.rs)           ├──▶ MusicXML (written only)
+                                              └──▶ schedule (notes in seconds)
 ```
 
 ## Score IR
@@ -78,6 +79,11 @@ Decorations, slurs, grace notes and lyrics are skipped.
   - guitars (GM 25–32): `clef=treble-8`, written an octave up;
   - basses (GM 33–40, contrabass): `clef=bass-8`, written an octave up;
   - other parts that sit mostly below G3: `clef=bass`.
+- **MIDI:** `midi::emit(&score)`, a Standard MIDI File (format 1). Track 0
+  holds the title, tempo, meter and key; each part has its own track, name,
+  program and channel (drums on 10). 480 ticks a quarter; repeats are played
+  out and tied notes joined, as in playback. Reading it back with
+  `midi::parse` gives the same notes at the same times.
 - **MusicXML:** `musicxml::emit(&score)`, a MusicXML 4.0 score-partwise
   document for MuseScore, Dorico, Finale and the like. Written only.
   - Chord symbols, numerals and other text go out as plain `<words>`, as
@@ -100,11 +106,20 @@ Each release attaches `scores-wasm.tgz`, an npm package built with
 `wasm-bindgen --target web`. Install it straight from the release:
 
 ```sh
-npm install https://github.com/shinra-engine/scores/releases/download/v0.3.0/scores-wasm.tgz
+npm install https://github.com/shinra-engine/scores/releases/download/v0.4.0/scores-wasm.tgz
 ```
 
 ```ts
-import init, { parseAbc, parseMidi, schedule, toAbc, toMusicXml, gmName, type Score } from 'scores';
+import init, {
+	parseAbc,
+	parseMidi,
+	schedule,
+	toAbc,
+	toMidi,
+	toMusicXml,
+	gmName,
+	type Score
+} from 'scores';
 
 await init(); // fetches scores_bg.wasm; call in the browser only
 const score: Score = parseAbc('X:1\nK:D\nFAd2|]');
@@ -112,6 +127,7 @@ for (const part of score.parts)
 	for (const e of part.voices[0].events) if (e.kind === 'note') console.log(e.pitch);
 const text = toAbc(score);
 const xml = toMusicXml(score); // MusicXML 4.0, chord symbols as plain words
+const mid: Uint8Array = toMidi(score); // Standard MIDI File
 
 const fromMidi = parseMidi(new Uint8Array(await file.arrayBuffer()), 16);
 const { notes, duration } = schedule(fromMidi); // { part, voice, event, midi, start, dur, velocity }[]
@@ -144,7 +160,7 @@ cargo run --example mid2abc -- song.mid 16 > song.abc
 Bump `version` in `Cargo.toml`, then push a matching tag:
 
 ```sh
-git tag v0.3.0 && git push origin v0.3.0
+git tag v0.4.0 && git push origin v0.4.0
 ```
 
 CI (`.github/workflows/release.yml`) builds the image, copies `dist/` out of

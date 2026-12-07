@@ -40,6 +40,14 @@ pub fn to_music_xml(score: Ts<Score>) -> Result<String, JsValue> {
     Ok(crate::musicxml::emit(&score))
 }
 
+/// Emit a Standard MIDI File (format 1): one track per part, repeats played
+/// out, tied notes joined.
+#[wasm_bindgen(js_name = toMidi)]
+pub fn to_midi(score: Ts<Score>) -> Result<Vec<u8>, JsValue> {
+    let score: Score = score.to_rust().map_err(js_err)?;
+    Ok(crate::midi::emit(&score))
+}
+
 /// Parse a Standard MIDI File. `grid` is the quantise step as a note value
 /// denominator (16 = sixteenth notes). Throws an `Error` with a message.
 #[wasm_bindgen(js_name = parseMidi)]

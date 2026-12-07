@@ -319,3 +319,42 @@ fn guitar_is_written_an_octave_up() {
     assert!(text.contains("E,2 B,2 E2 G2"), "{text}");
     assert_eq!(strip(s), strip(abc::parse(&text).unwrap()), "{text}");
 }
+
+#[test]
+fn midi_written_reads_back_the_same() {
+    let a = abc::parse(ENSEMBLE).unwrap();
+    let bytes = midi::emit(&a);
+    let b = midi::parse(&bytes, 16).unwrap();
+    assert_eq!(b.title.as_deref(), Some("Ensemble"));
+    assert_eq!(b.meter, a.meter);
+    assert_eq!(b.key, a.key);
+    assert_eq!(b.tempo, a.tempo);
+    let parts = |s: &Score| -> Vec<(Option<String>, Instrument)> {
+        s.parts
+            .iter()
+            .map(|p| (p.name.clone(), p.instrument))
+            .collect()
+    };
+    assert_eq!(parts(&b), parts(&a));
+    // The same notes sound at the same times: repeats played out, ties joined.
+    let sounding = |s: &Score| -> Vec<(u32, i32, String, String)> {
+        let mut v: Vec<_> = schedule::schedule(s)
+            .notes
+            .iter()
+            .map(|n| {
+                (
+                    n.part,
+                    n.midi,
+                    format!("{:.4}", n.start),
+                    format!("{:.4}", n.dur),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let expected = sounding(&a);
+    // Played twice: flute 4 + 1 tied, cello 2, drums 8.
+    assert_eq!(expected.len(), 2 * (5 + 2 + 8));
+    assert_eq!(sounding(&b), expected);
+}
