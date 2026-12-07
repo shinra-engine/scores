@@ -3,5 +3,6 @@
 mod emit;
 mod parse;
 
+pub(crate) use emit::clef;
 pub use emit::emit;
 pub use parse::parse;

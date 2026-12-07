@@ -188,7 +188,7 @@ ir_type! {
         /// from (`V7/V`: numerals = [V7, V]).
         Roman { numerals: Vec<RomanNumeral> },
         /// Any other text written on the music.
-        Text { text: String },
+        Text,
     }
 
     /// Where the text is written: the chord-symbol line, or an ABC annotation
@@ -203,6 +203,10 @@ ir_type! {
         /// Index into the voice's events.
         pub event: u32,
         pub place: Place,
+        /// The text as the author wrote it, without the quotes or the
+        /// placement sign. Every writer gives it back as it is.
+        pub text: String,
+        /// What the text was read as: a chord, a Roman numeral or plain text.
         pub harmony: Harmony,
         /// The quoted text, quotes included.
         pub span: Span,

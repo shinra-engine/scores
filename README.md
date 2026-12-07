@@ -7,8 +7,8 @@ emit a notation, or a playback schedule, from it.
 
 ```
 ABC      ──parse──▶ ┐                         ┌──▶ ABC
-MIDI     ──parse──▶ ├──▶  Score IR  ──────────┼──▶ schedule (notes in seconds)
-MusicXML  (planned) ┘   (src/ir.rs)           └──▶ MusicXML (planned)
+MIDI     ──parse──▶ ┴──▶  Score IR  ──────────┼──▶ schedule (notes in seconds)
+                        (src/ir.rs)           └──▶ MusicXML (written only)
 ```
 
 ## Score IR
@@ -18,9 +18,16 @@ A full score: `Score { title, meter, key, tempo, parts }`.
 - `Part { id, name, instrument, voices }`: one instrument. `instrument` is a
   General MIDI program (0–127) plus a `percussion` flag (MIDI channel 10),
   the numbering ABC, MusicXML, MIDI files and soundfonts all share.
-- `Voice { events }`: notes, chords, rests and bar lines in time order. A part
-  has more than one voice when its lines overlap (piano hands, a held note
-  under a moving line).
+- `Voice { events, harmony }`: notes, chords, rests and bar lines in time
+  order. A part has more than one voice when its lines overlap (piano hands,
+  a held note under a moving line).
+- `HarmonyMark { event, place, text, harmony, span }`: a chord symbol, Roman
+  numeral or other text written on an event. `text` is kept exactly as the
+  author wrote it, and every back end writes it back unchanged: keeping one
+  spelling is the author's job. `harmony` is what the text was read as, for
+  drawing and analysis: a `ChordName` (`Cm7`, `C-7` and `Cmin7` read as one),
+  a polychord (`B#dim/C7`), Roman numerals spelled in the key (`V65`, `V6/5`,
+  `viiø7/V`, `Ger65`), or plain `Text`.
 - Pitches are absolute: the key signature and measure accidentals are already
   applied. Durations are exact fractions of a whole note.
 - Every event carries a `span` into the source text, in UTF-16 code units, so
@@ -45,8 +52,9 @@ A full score: `Score { title, meter, key, tempo, parts }`.
 | bars `| || |] [| |: :| ::` | |
 
 Voice ids `X_v2`, `X_v3` … are extra voices of part `X`; the ABC back end
-writes multi-voice parts that way. Decorations, chord symbols, slurs, grace
-notes and lyrics are skipped.
+writes multi-voice parts that way. Chord symbols and annotations (`"Cm7"`,
+`"_V65"`, `"^Allegro"`) are kept on the note they are written before.
+Decorations, slurs, grace notes and lyrics are skipped.
 
 **MIDI** (`midi::parse(bytes, grid)`)
 
@@ -70,6 +78,17 @@ notes and lyrics are skipped.
   - guitars (GM 25–32): `clef=treble-8`, written an octave up;
   - basses (GM 33–40, contrabass): `clef=bass-8`, written an octave up;
   - other parts that sit mostly below G3: `clef=bass`.
+- **MusicXML:** `musicxml::emit(&score)`, a MusicXML 4.0 score-partwise
+  document for MuseScore, Dorico, Finale and the like. Written only.
+  - Chord symbols, numerals and other text go out as plain `<words>`, as
+    written, above or below as in the ABC.
+  - Pitches are written as they sound; guitars and basses get an octave clef
+    (`clef-octave-change -1`).
+  - Drums are unpitched notes at their drum-kit places with their noteheads,
+    one `<score-instrument>` per GM sound.
+  - Voices of a part share its measures (`<backup>`); long notes are split
+    into tied note symbols; repeats and other bar lines are kept.
+  - `cargo run --example abc2musicxml -- in.abc > out.musicxml`
 - **Playback:** `schedule::schedule(&score)` puts every note of every part on
   one timeline in seconds. Repeats are expanded and tied notes merged. Each
   note keeps its `part`, `voice` and `event` index, so a player can highlight
@@ -81,17 +100,18 @@ Each release attaches `scores-wasm.tgz`, an npm package built with
 `wasm-bindgen --target web`. Install it straight from the release:
 
 ```sh
-npm install https://github.com/shinra-engine/scores/releases/download/v0.2.3/scores-wasm.tgz
+npm install https://github.com/shinra-engine/scores/releases/download/v0.3.0/scores-wasm.tgz
 ```
 
 ```ts
-import init, { parseAbc, parseMidi, schedule, toAbc, gmName, type Score } from 'scores';
+import init, { parseAbc, parseMidi, schedule, toAbc, toMusicXml, gmName, type Score } from 'scores';
 
 await init(); // fetches scores_bg.wasm; call in the browser only
 const score: Score = parseAbc('X:1\nK:D\nFAd2|]');
 for (const part of score.parts)
 	for (const e of part.voices[0].events) if (e.kind === 'note') console.log(e.pitch);
 const text = toAbc(score);
+const xml = toMusicXml(score); // MusicXML 4.0, chord symbols as plain words
 
 const fromMidi = parseMidi(new Uint8Array(await file.arrayBuffer()), 16);
 const { notes, duration } = schedule(fromMidi); // { part, voice, event, midi, start, dur, velocity }[]
@@ -124,7 +144,7 @@ cargo run --example mid2abc -- song.mid 16 > song.abc
 Bump `version` in `Cargo.toml`, then push a matching tag:
 
 ```sh
-git tag v0.2.3 && git push origin v0.2.3
+git tag v0.3.0 && git push origin v0.3.0
 ```
 
 CI (`.github/workflows/release.yml`) builds the image, copies `dist/` out of

@@ -32,6 +32,14 @@ pub fn to_abc(score: Ts<Score>) -> Result<String, JsValue> {
     Ok(crate::abc::emit(&score))
 }
 
+/// Emit a MusicXML 4.0 document (score-partwise). Written only: chord
+/// symbols and other text go out as plain words, as written.
+#[wasm_bindgen(js_name = toMusicXml)]
+pub fn to_music_xml(score: Ts<Score>) -> Result<String, JsValue> {
+    let score: Score = score.to_rust().map_err(js_err)?;
+    Ok(crate::musicxml::emit(&score))
+}
+
 /// Parse a Standard MIDI File. `grid` is the quantise step as a note value
 /// denominator (16 = sixteenth notes). Throws an `Error` with a message.
 #[wasm_bindgen(js_name = parseMidi)]

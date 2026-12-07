@@ -41,7 +41,7 @@ struct Parser {
     /// Octaves a voice's notes are written above their sound (`clef=bass-8`).
     written_up: HashMap<(usize, usize), i8>,
     /// Chord symbols and annotations waiting for the note they are written on.
-    pending_harmony: Vec<(Place, Harmony, Span)>,
+    pending_harmony: Vec<(Place, String, Harmony, Span)>,
 }
 
 fn is_field_start(c: &[char]) -> bool {
@@ -213,12 +213,17 @@ impl Parser {
         let marks = std::mem::take(&mut self.pending_harmony);
         self.parts[p].voices[v]
             .harmony
-            .extend(marks.into_iter().map(|(place, harmony, span)| HarmonyMark {
-                event,
-                place,
-                harmony,
-                span,
-            }));
+            .extend(
+                marks
+                    .into_iter()
+                    .map(|(place, text, harmony, span)| HarmonyMark {
+                        event,
+                        place,
+                        text,
+                        harmony,
+                        span,
+                    }),
+            );
     }
 
     /// `"…"`: a chord symbol, or an annotation placed by its first character.
@@ -236,7 +241,8 @@ impl Parser {
         };
         let harmony = crate::harmony::parse(body, &self.key);
         let span = self.span(start, self.pos);
-        self.pending_harmony.push((place, harmony, span));
+        self.pending_harmony
+            .push((place, body.to_string(), harmony, span));
         Ok(())
     }
 

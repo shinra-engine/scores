@@ -10,6 +10,7 @@ pub mod gm;
 pub mod harmony;
 pub mod ir;
 pub mod midi;
+pub mod musicxml;
 pub mod schedule;
 
 #[cfg(feature = "wasm")]

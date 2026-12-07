@@ -1,10 +1,10 @@
 //! Harmony written on the music: chord symbols (`Cm/G`, `C-7`, `CΔ7`, `Cø`,
 //! `C7(b9,#11)`, polychords `B#dim/C7`) and Roman numerals (`V65`, `V6/5`,
 //! `V⁶₅`, `V7(65)`, `viio7/V`, `bVI`, `N6`, `Ger+65`). Each is parsed from the
-//! many ways it is written into one tree ([`Harmony`]) and written back one
-//! way ([`fmt::Display`]).
-
-use std::fmt;
+//! many ways it is written into one tree ([`Harmony`]). The tree is for
+//! reading (drawing, colouring, analysis); writers give back the text as the
+//! author wrote it ([`HarmonyMark::text`]): keeping one spelling is the
+//! author's to do, not the compiler's.
 
 use crate::ir::*;
 
@@ -18,9 +18,7 @@ pub fn parse(text: &str, key: &Key) -> Harmony {
     if let Some(h) = chord_or_poly(&t) {
         return h;
     }
-    Harmony::Text {
-        text: text.to_string(),
-    }
+    Harmony::Text
 }
 
 /// One spelling for the symbols that have many: ♯ ♭ 𝄪 𝄫, raised and lowered
@@ -494,147 +492,6 @@ fn spell(tonic: NoteName, mode: Mode, n: &Numeral) -> NoteName {
 
 // ------------------------------------------------------------------- writing
 
-fn accidentals(f: &mut fmt::Formatter, alter: i8) -> fmt::Result {
-    let c = if alter > 0 { "#" } else { "b" };
-    for _ in 0..alter.unsigned_abs() {
-        f.write_str(c)?;
-    }
-    Ok(())
-}
-
-impl fmt::Display for NoteName {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.step.letter())?;
-        accidentals(f, self.alter)
-    }
-}
-
-impl fmt::Display for Tone {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        accidentals(f, self.alter)?;
-        write!(f, "{}", self.degree)
-    }
-}
-
-impl fmt::Display for ChordName {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.root)?;
-        let n = self.extension.unwrap_or(7);
-        match (self.triad, self.seventh) {
-            (Triad::Diminished, Some(Seventh::Minor)) => write!(f, "m{n}b5")?,
-            (Triad::Diminished, Some(_)) => write!(f, "dim{n}")?,
-            (Triad::Diminished, None) => f.write_str("dim")?,
-            (Triad::Minor, Some(Seventh::Major)) => write!(f, "m(maj{n})")?,
-            (Triad::Minor, _) => f.write_str("m")?,
-            (Triad::Augmented, _) => f.write_str("aug")?,
-            (Triad::Power, _) => f.write_str("5")?,
-            _ => {}
-        }
-        let nine = Tone {
-            degree: 9,
-            alter: 0,
-        };
-        let six_nine = self.sixth && self.added.contains(&nine);
-        if self.sixth {
-            f.write_str(if six_nine { "6/9" } else { "6" })?;
-        }
-        match (self.triad, self.seventh) {
-            (Triad::Diminished, Some(_)) | (Triad::Minor, Some(Seventh::Major)) => {}
-            (_, Some(Seventh::Major)) => write!(f, "maj{n}")?,
-            (_, Some(_)) => write!(f, "{n}")?,
-            _ => {}
-        }
-        match self.triad {
-            Triad::Sus2 => f.write_str("sus2")?,
-            Triad::Sus4 => f.write_str("sus4")?,
-            _ => {}
-        }
-        for t in &self.alterations {
-            write!(f, "{t}")?;
-        }
-        for t in self.added.iter().filter(|t| !(six_nine && **t == nine)) {
-            write!(f, "add{t}")?;
-        }
-        for d in &self.omitted {
-            write!(f, "no{d}")?;
-        }
-        if self.altered {
-            f.write_str("alt")?;
-        }
-        if let Some(b) = self.bass {
-            write!(f, "/{b}")?;
-        }
-        Ok(())
-    }
-}
-
-/// Figured-bass figures for a seventh or triad in an inversion.
-pub fn figures(seventh: bool, inversion: u8) -> &'static str {
-    match (seventh, inversion) {
-        (false, 1) => "6",
-        (false, 2) => "64",
-        (true, 0) => "7",
-        (true, 1) => "65",
-        (true, 2) => "43",
-        (true, _) => "42",
-        _ => "",
-    }
-}
-
-impl fmt::Display for RomanNumeral {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        accidentals(f, self.alter)?;
-        if let Some(s) = self.special {
-            let name = match s {
-                Special::Neapolitan => "N",
-                Special::Italian => "It",
-                Special::French => "Fr",
-                Special::German => "Ger",
-            };
-            return write!(f, "{name}{}", figures(self.seventh, self.inversion));
-        }
-        let n = ["I", "II", "III", "IV", "V", "VI", "VII"][(self.degree - 1) as usize];
-        if self.upper {
-            f.write_str(n)?;
-        } else {
-            f.write_str(&n.to_ascii_lowercase())?;
-        }
-        let fig = figures(self.seventh, self.inversion);
-        match self.quality {
-            Some(RomanQuality::Diminished) => f.write_str("o")?,
-            Some(RomanQuality::HalfDiminished) => f.write_str("ø")?,
-            Some(RomanQuality::Augmented) => f.write_str("+")?,
-            // `IM7`, `IM65`: the M stands before the figures.
-            Some(RomanQuality::MajorSeventh) => f.write_str("M")?,
-            None => {}
-        }
-        f.write_str(fig)
-    }
-}
-
-impl fmt::Display for Harmony {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Harmony::Chord { chord } => write!(f, "{chord}"),
-            Harmony::Poly { upper, lower } => {
-                // `D/C` would read as a bass note: a bare lower triad needs `|`.
-                let bare = *lower == ChordName::major(lower.root);
-                write!(f, "{upper}{}{lower}", if bare { "|" } else { "/" })
-            }
-            Harmony::Roman { numerals } => {
-                for (k, n) in numerals.iter().enumerate() {
-                    if k > 0 {
-                        f.write_str("/")?;
-                    }
-                    write!(f, "{n}")?;
-                }
-                Ok(())
-            }
-            Harmony::Text { text } => f.write_str(text),
-        }
-    }
-}
-
 /// The mark as ABC: the text in quotes, after its placement sign.
 pub fn quoted(m: &HarmonyMark) -> String {
     let place = match m.place {
@@ -645,7 +502,7 @@ pub fn quoted(m: &HarmonyMark) -> String {
         Place::Right => ">",
         Place::Free => "@",
     };
-    format!("\"{place}{}\"", m.harmony)
+    format!("\"{place}{}\"", m.text)
 }
 
 #[cfg(test)]
@@ -661,8 +518,17 @@ mod tests {
         mode: Mode::Major,
     };
 
-    fn canon(t: &str) -> String {
-        parse(t, &C).to_string()
+    /// `"F#"` → F♯.
+    fn note(t: &str) -> NoteName {
+        let c: Vec<char> = t.chars().collect();
+        note_name(&c, &mut 0).unwrap()
+    }
+
+    fn chord(t: &str) -> ChordName {
+        match parse(t, &C) {
+            Harmony::Chord { chord } => chord,
+            h => panic!("{t} is not a chord: {h:?}"),
+        }
     }
 
     #[test]
@@ -692,30 +558,31 @@ mod tests {
         ] {
             assert_eq!(parse(a, &C), parse(b, &C), "{a} = {b}");
         }
-        assert_eq!(canon("C-7♭5"), "Cm7b5");
-        assert_eq!(canon("CΔ"), "Cmaj7");
-        assert_eq!(canon("C7(b9,#11)"), "C7b9#11");
+        let half = chord("C-7♭5");
+        assert_eq!(half.triad, Triad::Diminished);
+        assert_eq!(half.seventh, Some(Seventh::Minor));
+        assert!(half.alterations.is_empty());
+        assert_eq!(chord("CΔ").seventh, Some(Seventh::Major));
     }
 
     #[test]
     fn slash_is_a_bass_note_or_a_lower_chord() {
-        let Harmony::Chord { chord } = parse("Cm/G", &C) else {
-            panic!("slash chord")
-        };
-        assert_eq!(chord.bass.map(|b| b.to_string()), Some("G".into()));
-        assert_eq!(chord.triad, Triad::Minor);
+        let c = chord("Cm/G");
+        assert_eq!(c.bass, Some(note("G")));
+        assert_eq!(c.triad, Triad::Minor);
 
         let Harmony::Poly { upper, lower } = parse("B#dim/C7", &C) else {
             panic!("polychord")
         };
-        assert_eq!(upper.to_string(), "B#dim");
-        assert_eq!(lower.to_string(), "C7");
+        assert_eq!(upper, chord("B#dim"));
+        assert_eq!(lower, chord("C7"));
         assert_eq!(parse("B#dim|C7", &C), parse("B#dim/C7", &C));
         assert_eq!(parse("B♯dim over C7", &C), parse("B#dim/C7", &C));
-        // A bare lower triad is written with `|`, so it reads back the same.
-        let d_over_c = parse("D|C", &C);
-        assert_eq!(d_over_c.to_string(), "D|C");
-        assert_eq!(parse(&d_over_c.to_string(), &C), d_over_c);
+        // A bare chord under `|` is a lower chord, not a bass note.
+        let Harmony::Poly { lower, .. } = parse("D|C", &C) else {
+            panic!("polychord")
+        };
+        assert_eq!(lower, ChordName::major(note("C")));
     }
 
     fn numerals(t: &str, k: &Key) -> Vec<RomanNumeral> {
@@ -729,36 +596,42 @@ mod tests {
     fn figures_meet_in_one_tree() {
         let g = key(Step::G, 0, Mode::Major);
         for t in ["V65", "V6/5", "V⁶₅", "V7(65)", "V7(6/5)", "V^6_5"] {
-            let n = &numerals(t, &g)[0];
-            assert!(n.seventh && n.inversion == 1, "{t}");
-            assert_eq!(n.root.to_string(), "D", "{t}");
-            assert_eq!(parse(t, &g).to_string(), "V65");
+            assert_eq!(numerals(t, &g), numerals("V65", &g), "{t}");
         }
-        assert_eq!(parse("I6/4", &g).to_string(), "I64");
-        assert_eq!(parse("V2", &g).to_string(), "V42");
+        let v65 = &numerals("V65", &g)[0];
+        assert!(v65.seventh && v65.inversion == 1);
+        assert_eq!(v65.root, note("D"));
+        let i64 = &numerals("I6/4", &g)[0];
+        assert!(!i64.seventh && i64.inversion == 2);
+        let v2 = &numerals("V2", &g)[0];
+        assert!(v2.seventh && v2.inversion == 3);
     }
 
     #[test]
     fn numerals_are_spelled_in_their_key() {
         let a_minor = key(Step::A, 0, Mode::Minor);
-        let root = |t: &str, k: &Key| numerals(t, k)[0].root.to_string();
-        assert_eq!(root("vii°7", &a_minor), "G#");
-        assert_eq!(root("VII", &a_minor), "G");
-        assert_eq!(root("III", &a_minor), "C");
-        assert_eq!(root("V7/V", &C), "D");
-        assert_eq!(root("viio7/ii", &C), "C#");
-        assert_eq!(root("bVI", &C), "Ab");
-        assert_eq!(root("N6", &C), "Db");
-        assert_eq!(root("Ger+65", &C), "Ab");
-        assert_eq!(root("V", &key(Step::E, -1, Mode::Major)), "Bb");
-        assert_eq!(parse("viiø7", &C).to_string(), "viiø7");
-        assert_eq!(parse("It+6", &C).to_string(), "It6");
+        let root = |t: &str, k: &Key| numerals(t, k)[0].root;
+        assert_eq!(root("vii°7", &a_minor), note("G#"));
+        assert_eq!(root("VII", &a_minor), note("G"));
+        assert_eq!(root("III", &a_minor), note("C"));
+        assert_eq!(root("V7/V", &C), note("D"));
+        assert_eq!(root("viio7/ii", &C), note("C#"));
+        assert_eq!(root("bVI", &C), note("Ab"));
+        assert_eq!(root("N6", &C), note("Db"));
+        assert_eq!(root("Ger+65", &C), note("Ab"));
+        assert_eq!(root("V", &key(Step::E, -1, Mode::Major)), note("Bb"));
+        let half = &numerals("viiø7", &C)[0];
+        assert_eq!(half.quality, Some(RomanQuality::HalfDiminished));
+        assert!(half.seventh);
+        let it = &numerals("It+6", &C)[0];
+        assert_eq!(it.special, Some(Special::Italian));
+        assert_eq!(it.inversion, 1);
     }
 
     #[test]
     fn other_text_stays_text() {
         for t in ["Allegro", "rit.", "Fine", "via", "Hello"] {
-            assert!(matches!(parse(t, &C), Harmony::Text { .. }), "{t}");
+            assert_eq!(parse(t, &C), Harmony::Text, "{t}");
         }
     }
 }
