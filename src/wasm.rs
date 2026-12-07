@@ -33,7 +33,7 @@ pub fn to_abc(score: Ts<Score>) -> Result<String, JsValue> {
 }
 
 /// Emit a MusicXML 4.0 document (score-partwise). Written only: chord
-/// symbols and other text go out as plain words, as written.
+/// symbols and Roman numerals go out as `<harmony>`, other text as words.
 #[wasm_bindgen(js_name = toMusicXml)]
 pub fn to_music_xml(score: Ts<Score>) -> Result<String, JsValue> {
     let score: Score = score.to_rust().map_err(js_err)?;

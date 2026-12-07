@@ -1,8 +1,16 @@
 //! MusicXML 4.0 (score-partwise) writer <https://www.w3.org/2021/06/musicxml40/>.
 //!
 //! Written only: a score goes out to MuseScore, Dorico, Finale and the like.
-//! Chord symbols, Roman numerals and other text go out as plain `<words>`, as
-//! the author wrote them; keeping one spelling is the author's to do.
+//! What is written on the music goes out as what it was read as, spelled as
+//! the author wrote it (keeping one spelling is the author's to do):
+//! - chord symbols and polychords as `<harmony>`: root, kind, bass and
+//!   degrees for the reader to play and transpose, the author's text in
+//!   `text` attributes for it to show;
+//! - Roman numerals as `<harmony>` numerals, the way MuseScore's Roman
+//!   numeral analysis reads them: the figures stacked (`V65`: V, then 6
+//!   above 5);
+//! - other text as `<words>`.
+//!
 //! Pitches are written as they sound: an octave clef (`clef-octave-change`)
 //! shows guitars and basses an octave up. Drums are unpitched notes at their
 //! drum-kit places, one `<score-instrument>` per sound.
@@ -332,7 +340,7 @@ fn write_part(out: &mut String, score: &Score, n: usize, part: &Part, div: u32) 
             for &i in &measure.events {
                 let voice = &part.voices[v];
                 for mark in voice.harmony.iter().filter(|h| h.event as usize == i) {
-                    words(out, mark, v + 1);
+                    written(out, mark, &score.key, v + 1);
                 }
                 let tied_in = i > 0 && tie_of(&voice.events[i - 1]);
                 length += event(out, &voice.events[i], tied_in, v + 1, &id, drums, div);
@@ -431,18 +439,239 @@ fn tempo(out: &mut String, score: &Score) {
     );
 }
 
-/// A chord symbol, numeral or text, as written, before the note it is on.
-fn words(out: &mut String, mark: &HarmonyMark, voice: usize) {
+/// A chord symbol, numeral or text, before the note it is on.
+fn written(out: &mut String, mark: &HarmonyMark, key: &Key, voice: usize) {
     let placement = match mark.place {
         Place::Chord | Place::Above => " placement=\"above\"",
         Place::Below => " placement=\"below\"",
         Place::Left | Place::Right | Place::Free => "",
     };
+    match &mark.harmony {
+        Harmony::Chord { chord } => {
+            let _ = writeln!(out, "      <harmony{placement}>");
+            harmony_chord(out, chord, &mark.text);
+            out.push_str("      </harmony>\n");
+        }
+        Harmony::Poly { upper, lower } => {
+            let (u, l) = poly_halves(&mark.text);
+            let _ = writeln!(out, "      <harmony{placement}>");
+            harmony_chord(out, upper, u);
+            harmony_chord(out, lower, l);
+            out.push_str("      </harmony>\n");
+        }
+        Harmony::Roman { numerals } => {
+            let _ = writeln!(out, "      <harmony{placement}>");
+            roman(out, &numerals[0], &mark.text, key);
+            out.push_str("      </harmony>\n");
+        }
+        Harmony::Text => words(out, &mark.text, placement, voice),
+    }
+}
+
+fn words(out: &mut String, text: &str, placement: &str, voice: usize) {
     let _ = writeln!(
         out,
         "      <direction{placement}>\n        <direction-type>\n          <words>{}</words>\n        </direction-type>\n        <voice>{voice}</voice>\n      </direction>",
-        esc(&mark.text)
+        esc(text)
     );
+}
+
+/// Where the numeral ends in the author's text: `bVII` `viiø43` `Ger65`
+/// `V65/V` → (`bVII`, ``), (`vii`, `ø43`), (`Ger`, `65`), (`V`, `65/V`).
+fn numeral_split(text: &str) -> (&str, &str) {
+    let t = text.trim();
+    let end: usize = t
+        .chars()
+        .take_while(|c| "#b♯♭".contains(*c))
+        .map(char::len_utf8)
+        .sum();
+    let rest = &t[end..];
+    let name = ["Ger", "It", "Fr", "N"]
+        .iter()
+        .find(|w| rest.starts_with(*w))
+        .map_or_else(
+            || {
+                rest.chars()
+                    .take_while(|c| "IViv".contains(*c))
+                    .map(char::len_utf8)
+                    .sum()
+            },
+            |w| w.len(),
+        );
+    t.split_at(end + name)
+}
+
+/// A Roman numeral as MuseScore's Roman numeral analysis reads it: the
+/// numeral in `numeral-root`, the rest as written (quality, figures,
+/// `/V`) in the kind's text, which it typesets with the figures stacked.
+/// No `<inversion>`: the figures already say it, and a reader would add them
+/// again.
+fn roman(out: &mut String, n: &RomanNumeral, text: &str, key: &Key) {
+    let (root, rest) = numeral_split(text);
+    let _ = writeln!(
+        out,
+        "        <numeral>\n          <numeral-root text=\"{}\">{}</numeral-root>",
+        esc(root),
+        n.degree
+    );
+    if n.alter != 0 {
+        let _ = writeln!(out, "          <numeral-alter>{}</numeral-alter>", n.alter);
+    }
+    let mode = if matches!(key.mode, Mode::Minor | Mode::Aeolian) {
+        "minor"
+    } else {
+        "major"
+    };
+    let _ = writeln!(
+        out,
+        "          <numeral-key>\n            <numeral-fifths>{}</numeral-fifths>\n            <numeral-mode>{mode}</numeral-mode>\n          </numeral-key>\n        </numeral>",
+        key.fifths()
+    );
+    let kind = match (n.special, n.quality, n.seventh, n.upper) {
+        (Some(Special::Neapolitan), ..) => "Neapolitan",
+        (Some(Special::Italian), ..) => "Italian",
+        (Some(Special::French), ..) => "French",
+        (Some(Special::German), ..) => "German",
+        (None, Some(RomanQuality::HalfDiminished), ..) => "half-diminished",
+        (None, Some(RomanQuality::Diminished), true, _) => "diminished-seventh",
+        (None, Some(RomanQuality::Diminished), false, _) => "diminished",
+        (None, Some(RomanQuality::Augmented), true, _) => "augmented-seventh",
+        (None, Some(RomanQuality::Augmented), false, _) => "augmented",
+        (None, Some(RomanQuality::MajorSeventh), _, true) => "major-seventh",
+        (None, Some(RomanQuality::MajorSeventh), _, false) => "major-minor",
+        (None, None, true, true) => "dominant",
+        (None, None, true, false) => "minor-seventh",
+        (None, None, false, true) => "major",
+        (None, None, false, false) => "minor",
+    };
+    let _ = writeln!(out, "        <kind text=\"{}\">{kind}</kind>", esc(rest));
+}
+
+/// The author's text of each chord of a polychord: `B#dim/C7` → `B#dim`, `C7`.
+fn poly_halves(text: &str) -> (&str, &str) {
+    for sep in ["|", ";", "\n", " over "] {
+        if let Some((u, l)) = text.split_once(sep) {
+            return (u.trim(), l.trim());
+        }
+    }
+    text.split_once('/')
+        .map_or((text, ""), |(u, l)| (u.trim(), l.trim()))
+}
+
+/// What follows the root in the author's text, up to a slash bass:
+/// `D7/F#` → `7`, `C-7` → `-7`.
+fn kind_text<'a>(text: &'a str, chord: &ChordName) -> &'a str {
+    let mut rest = text.trim();
+    let mut chars = rest.char_indices();
+    chars.next();
+    let after = chars
+        .find(|&(_, c)| !"#b♯♭𝄪𝄫".contains(c))
+        .map_or(rest.len(), |(i, _)| i);
+    rest = &rest[after..];
+    if chord.bass.is_some()
+        && let Some(slash) = rest.rfind('/')
+    {
+        rest = &rest[..slash];
+    }
+    rest
+}
+
+/// The MusicXML kind of a chord, with the tones its kind does not name.
+fn kind(c: &ChordName) -> &'static str {
+    let ext = c.extension.unwrap_or(7);
+    match (c.triad, c.seventh) {
+        (Triad::Major, None) if c.sixth => "major-sixth",
+        (Triad::Major, None) => "major",
+        (Triad::Major, Some(Seventh::Major)) => match ext {
+            9 => "major-ninth",
+            11 => "major-11th",
+            13 => "major-13th",
+            _ => "major-seventh",
+        },
+        (Triad::Major, Some(_)) => match ext {
+            9 => "dominant-ninth",
+            11 => "dominant-11th",
+            13 => "dominant-13th",
+            _ => "dominant",
+        },
+        (Triad::Minor, None) if c.sixth => "minor-sixth",
+        (Triad::Minor, None) => "minor",
+        (Triad::Minor, Some(Seventh::Major)) => "major-minor",
+        (Triad::Minor, Some(_)) => match ext {
+            9 => "minor-ninth",
+            11 => "minor-11th",
+            13 => "minor-13th",
+            _ => "minor-seventh",
+        },
+        (Triad::Diminished, None) => "diminished",
+        (Triad::Diminished, Some(Seventh::Minor)) => "half-diminished",
+        (Triad::Diminished, Some(_)) => "diminished-seventh",
+        (Triad::Augmented, None) => "augmented",
+        (Triad::Augmented, Some(_)) => "augmented-seventh",
+        (Triad::Sus2, _) => "suspended-second",
+        (Triad::Sus4, _) => "suspended-fourth",
+        (Triad::Power, _) => "power",
+    }
+}
+
+/// One chord of a `<harmony>`: root, kind (shown as the author wrote it),
+/// bass, and the tones added, altered or left out.
+fn harmony_chord(out: &mut String, c: &ChordName, text: &str) {
+    let _ = writeln!(
+        out,
+        "        <root>\n          <root-step>{}</root-step>",
+        c.root.step.letter()
+    );
+    if c.root.alter != 0 {
+        let _ = writeln!(out, "          <root-alter>{}</root-alter>", c.root.alter);
+    }
+    out.push_str("        </root>\n");
+    let _ = writeln!(
+        out,
+        "        <kind text=\"{}\">{}</kind>",
+        esc(kind_text(text, c)),
+        kind(c)
+    );
+    if let Some(b) = c.bass {
+        let _ = writeln!(
+            out,
+            "        <bass>\n          <bass-step>{}</bass-step>",
+            b.step.letter()
+        );
+        if b.alter != 0 {
+            let _ = writeln!(out, "          <bass-alter>{}</bass-alter>", b.alter);
+        }
+        out.push_str("        </bass>\n");
+    }
+    // The kind's text already shows these: they are for playing.
+    let ext = c
+        .extension
+        .unwrap_or(if c.seventh.is_some() { 7 } else { 5 });
+    let sixth_nine = c.sixth;
+    let mut degree = |value: u8, alter: i8, kind: &str| {
+        let _ = writeln!(
+            out,
+            "        <degree print-object=\"no\">\n          <degree-value>{value}</degree-value>\n          <degree-alter>{alter}</degree-alter>\n          <degree-type>{kind}</degree-type>\n        </degree>"
+        );
+    };
+    for t in &c.alterations {
+        let kind = if t.degree <= 5 || t.degree <= ext {
+            "alter"
+        } else {
+            "add"
+        };
+        degree(t.degree, t.alter, kind);
+    }
+    for t in &c.added {
+        if sixth_nine && t.degree == 9 && t.alter == 0 {
+            degree(9, 0, "add");
+            continue;
+        }
+        degree(t.degree, t.alter, "add");
+    }
+    for &d in &c.omitted {
+        degree(d, 0, "subtract");
+    }
 }
 
 /// Write one event; returns its length in divisions.

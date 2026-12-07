@@ -86,8 +86,14 @@ Decorations, slurs, grace notes and lyrics are skipped.
   `midi::parse` gives the same notes at the same times.
 - **MusicXML:** `musicxml::emit(&score)`, a MusicXML 4.0 score-partwise
   document for MuseScore, Dorico, Finale and the like. Written only.
-  - Chord symbols, numerals and other text go out as plain `<words>`, as
-    written, above or below as in the ABC.
+  - Chord symbols and polychords go out as `<harmony>` (root, kind, bass,
+    degrees), so MuseScore opens them as chord symbols it can play and
+    transpose; the author's text rides along in `kind text`.
+  - Roman numerals go out as `<harmony>` numerals the way MuseScore's Roman
+    numeral analysis reads them: the numeral in `numeral-root`, the rest as
+    written (`65`, `ø43`, `65/V`) in `kind text`, which it typesets with the
+    figures stacked (V⁶₅). No `<inversion>`: the figures say it.
+  - Other text (`"^Allegro"`) goes out as `<words>`.
   - Pitches are written as they sound; guitars and basses get an octave clef
     (`clef-octave-change -1`).
   - Drums are unpitched notes at their drum-kit places with their noteheads,
@@ -106,7 +112,7 @@ Each release attaches `scores-wasm.tgz`, an npm package built with
 `wasm-bindgen --target web`. Install it straight from the release:
 
 ```sh
-npm install https://github.com/shinra-engine/scores/releases/download/v0.4.0/scores-wasm.tgz
+npm install https://github.com/shinra-engine/scores/releases/download/v0.5.0/scores-wasm.tgz
 ```
 
 ```ts
@@ -126,7 +132,7 @@ const score: Score = parseAbc('X:1\nK:D\nFAd2|]');
 for (const part of score.parts)
 	for (const e of part.voices[0].events) if (e.kind === 'note') console.log(e.pitch);
 const text = toAbc(score);
-const xml = toMusicXml(score); // MusicXML 4.0, chord symbols as plain words
+const xml = toMusicXml(score); // MusicXML 4.0
 const mid: Uint8Array = toMidi(score); // Standard MIDI File
 
 const fromMidi = parseMidi(new Uint8Array(await file.arrayBuffer()), 16);
@@ -160,7 +166,7 @@ cargo run --example mid2abc -- song.mid 16 > song.abc
 Bump `version` in `Cargo.toml`, then push a matching tag:
 
 ```sh
-git tag v0.4.0 && git push origin v0.4.0
+git tag v0.5.0 && git push origin v0.5.0
 ```
 
 CI (`.github/workflows/release.yml`) builds the image, copies `dist/` out of

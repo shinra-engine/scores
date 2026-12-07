@@ -29,20 +29,72 @@ fn xml() -> String {
 }
 
 #[test]
-fn text_goes_out_as_written() {
+fn chords_numerals_and_text_go_out_as_what_they_are() {
     let x = xml();
-    // Plain words, the author's spelling, placed as in the ABC.
-    assert!(x.contains("<direction placement=\"above\">\n        <direction-type>\n          <words>C-7</words>"), "{x}");
+    // A chord symbol: a <harmony> to play and transpose, shown as written.
     assert!(
         x.contains(
-            "<direction placement=\"below\">\n        <direction-type>\n          <words>i7</words>"
+            "<harmony placement=\"above\">\n        <root>\n          <root-step>C</root-step>\n        </root>\n        <kind text=\"-7\">minor-seventh</kind>\n      </harmony>"
         ),
         "{x}"
     );
-    assert!(x.contains("<words>B#dim/C7</words>"));
+    // A polychord: one <harmony>, the upper chord then the lower.
+    assert!(
+        x.contains(
+            "<root-step>B</root-step>\n          <root-alter>1</root-alter>\n        </root>\n        <kind text=\"dim\">diminished</kind>\n        <root>\n          <root-step>C</root-step>\n        </root>\n        <kind text=\"7\">dominant</kind>"
+        ),
+        "{x}"
+    );
+    // A Roman numeral: a <harmony> numeral, the figures in the kind's text.
+    assert!(
+        x.contains(
+            "<harmony placement=\"below\">\n        <numeral>\n          <numeral-root text=\"i\">1</numeral-root>\n          <numeral-key>\n            <numeral-fifths>-6</numeral-fifths>\n            <numeral-mode>minor</numeral-mode>\n          </numeral-key>\n        </numeral>\n        <kind text=\"7\">minor-seventh</kind>\n      </harmony>"
+        ),
+        "{x}"
+    );
+    // Other text stays words.
     assert!(x.contains("<words>Allegro</words>"));
-    assert!(!x.contains("<harmony"));
+    assert!(!x.contains("<words>C-7</words>"));
     assert!(x.contains("<work-title>Edge cases &amp; &lt;escapes&gt;</work-title>"));
+}
+
+#[test]
+fn numerals_keep_their_figures_as_written() {
+    let src = "X:1\nL:1/4\nK:G\n\"_V65\"F \"_V6/5\"F \"_V7(65)\"F \"_V65/V\"^c \"_viiø43\"c \"_bVI\"E \"_Ger65\"E \"_It6\"E|]\n";
+    let x = musicxml::emit(&abc::parse(src).unwrap());
+    let pairs: Vec<(&str, &str, &str)> = x
+        .split("<numeral-root text=\"")
+        .skip(1)
+        .map(|h| {
+            let root = &h[..h.find('"').unwrap()];
+            let k = &h[h.find("<kind text=\"").unwrap() + 12..];
+            let text = &k[..k.find('"').unwrap()];
+            let kind = &k[k.find('>').unwrap() + 1..k.find("</kind>").unwrap()];
+            (root, text, kind)
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("V", "65", "dominant"),
+            ("V", "6/5", "dominant"),
+            ("V", "7(65)", "dominant"),
+            ("V", "65/V", "dominant"),
+            ("vii", "ø43", "half-diminished"),
+            ("bVI", "", "major"),
+            ("Ger", "65", "German"),
+            ("It", "6", "Italian"),
+        ]
+    );
+    // ♭VI: the degree lowered.
+    assert!(x.contains(
+        "<numeral-root text=\"bVI\">6</numeral-root>\n          <numeral-alter>-1</numeral-alter>"
+    ));
+    // No <inversion>: the figures say it, and a reader would add them again.
+    assert!(!x.contains("<inversion>"));
+    // A slash chord is still a chord, with its bass.
+    let chord = musicxml::emit(&abc::parse("X:1\nK:G\n\"D7/F#\"F|]\n").unwrap());
+    assert!(chord.contains("<kind text=\"7\">dominant</kind>\n        <bass>\n          <bass-step>F</bass-step>\n          <bass-alter>1</bass-alter>"));
 }
 
 #[test]
