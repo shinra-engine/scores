@@ -1,10 +1,12 @@
 //! ABC front end: source text -> Score IR.
 //!
 //! Supported: header fields X T M L Q K; voices (`V:` lines and `[V:…]`,
-//! `name="…"`), instruments (`%%MIDI program N`, `%%MIDI channel 10` for
-//! drums); notes with accidentals, octave marks and lengths; rests; chords;
-//! ties; broken rhythm (`>` `<`); bar lines and repeats. Decorations, chord
-//! symbols, slurs, grace notes and lyric lines are skipped. Anything that would
+//! `name="…"`, octave clefs `clef=bass-8` / `treble-8`), instruments
+//! (`%%MIDI program N`, `%%MIDI channel 10` for drums), drum places
+//! (`%%percmap <note> <GM key>`); notes with accidentals, octave marks and
+//! lengths; rests; chords; ties; broken rhythm (`>` `<`); bar lines and
+//! repeats. Decorations, chord symbols, slurs, grace notes and lyric lines are
+//! skipped. Anything that would
 //! change the music in a way the IR cannot hold yet (tuplets, other inline
 //! fields, variant endings, mid-tune M/L/K/Q) is a `ParseError` rather than
 //! silently wrong.
@@ -34,6 +36,12 @@ struct Parser {
     cur: Option<(usize, usize)>,
     /// Length factor a preceding `>`/`<` left for the next note.
     pending_broken: Option<Frac>,
+    /// `%%percmap`: written note -> GM drum key, for percussion parts.
+    percmap: HashMap<String, u8>,
+    /// Octaves a voice's notes are written above their sound (`clef=bass-8`).
+    written_up: HashMap<(usize, usize), i8>,
+    /// Chord symbols and annotations waiting for the note they are written on.
+    pending_harmony: Vec<(Place, Harmony, Span)>,
 }
 
 fn is_field_start(c: &[char]) -> bool {
@@ -64,6 +72,9 @@ impl Parser {
             parts: Vec::new(),
             cur: None,
             pending_broken: None,
+            percmap: HashMap::new(),
+            written_up: HashMap::new(),
+            pending_harmony: Vec::new(),
         }
     }
 
@@ -99,7 +110,7 @@ impl Parser {
         };
         let voices = &mut self.parts[p].voices;
         while voices.len() <= n {
-            voices.push(Voice { events: Vec::new() });
+            voices.push(Voice::default());
         }
         (p, n)
     }
@@ -139,7 +150,38 @@ impl Parser {
         if let Some(name) = attr(value, "name").or_else(|| attr(value, "nm")) {
             self.parts[slot.0].name = Some(name);
         }
+        // An octave clef: `bass-8` sounds an octave below what is written.
+        if let Some(clef) = attr(value, "clef") {
+            let up = if clef.ends_with("-8") || clef.ends_with("_8") {
+                1
+            } else if clef.ends_with("+8") || clef.ends_with("^8") {
+                -1
+            } else {
+                0
+            };
+            self.written_up.insert(slot, up);
+        }
         Ok(())
+    }
+
+    /// `%%percmap <note> <GM key> [head]`: where a drum sound is written.
+    fn percmap_directive(
+        &mut self,
+        line: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<(), ParseError> {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            [_, note, key, ..] => match key.parse::<u8>() {
+                Ok(k) if k < 128 => {
+                    self.percmap.insert(note.to_string(), k);
+                    Ok(())
+                }
+                _ => self.err("%%percmap needs a General MIDI drum key number", start, end),
+            },
+            _ => self.err("%%percmap needs a note and a drum key", start, end),
+        }
     }
 
     /// `%%MIDI program [channel] N` / `%%MIDI channel N` for the current part.
@@ -159,7 +201,43 @@ impl Parser {
     }
 
     fn push(&mut self, e: Event) {
-        self.events().push(e);
+        let bar = matches!(e, Event::Bar { .. });
+        let events = self.events();
+        events.push(e);
+        let event = (events.len() - 1) as u32;
+        // Text before a bar line waits for the next note or rest.
+        if bar || self.pending_harmony.is_empty() {
+            return;
+        }
+        let (p, v) = self.current();
+        let marks = std::mem::take(&mut self.pending_harmony);
+        self.parts[p].voices[v]
+            .harmony
+            .extend(marks.into_iter().map(|(place, harmony, span)| HarmonyMark {
+                event,
+                place,
+                harmony,
+                span,
+            }));
+    }
+
+    /// `"…"`: a chord symbol, or an annotation placed by its first character.
+    fn harmony(&mut self) -> Result<(), ParseError> {
+        let start = self.pos;
+        self.skip_to('"', "chord symbol")?;
+        let text: String = self.chars[start + 1..self.pos - 1].iter().collect();
+        let (place, body) = match text.chars().next() {
+            Some('^') => (Place::Above, &text[1..]),
+            Some('_') => (Place::Below, &text[1..]),
+            Some('<') => (Place::Left, &text[1..]),
+            Some('>') => (Place::Right, &text[1..]),
+            Some('@') => (Place::Free, &text[1..]),
+            _ => (Place::Chord, text.as_str()),
+        };
+        let harmony = crate::harmony::parse(body, &self.key);
+        let span = self.span(start, self.pos);
+        self.pending_harmony.push((place, harmony, span));
+        Ok(())
     }
 
     fn peek(&self) -> Option<char> {
@@ -200,6 +278,10 @@ impl Parser {
             let text: String = line[first..].iter().collect();
             if text.starts_with("%%MIDI") {
                 self.midi_directive(&text[2..], start, end)?;
+                continue;
+            }
+            if text.starts_with("%%percmap") {
+                self.percmap_directive(&text, start, end)?;
                 continue;
             }
             if line[first] == '%' {
@@ -312,11 +394,14 @@ impl Parser {
                     if self.at_line_start() && text.starts_with("%%MIDI") {
                         self.midi_directive(&text[2..], start, end)?;
                     }
+                    if self.at_line_start() && text.starts_with("%%percmap") {
+                        self.percmap_directive(&text, start, end)?;
+                    }
                     self.pos = end;
                 }
                 '\\' | '`' | ')' | '.' | '~' | 'H' | 'L' | 'M' | 'O' | 'P' | 'S' | 'T' | 'u'
                 | 'v' => self.pos += 1,
-                '"' => self.skip_to('"', "annotation")?,
+                '"' => self.harmony()?,
                 '!' => self.skip_to('!', "decoration")?,
                 '+' => self.skip_to('+', "decoration")?,
                 '{' => self.skip_to('}', "grace notes")?,
@@ -438,6 +523,17 @@ impl Parser {
             octave += if c == '\'' { 1 } else { -1 };
             self.pos += 1;
         }
+        // A percussion part's note names a drum through %%percmap.
+        let written: String = self.chars[start..self.pos].iter().collect();
+        let voice = self.current();
+        if self.parts[voice.0].instrument.percussion
+            && let Some(&key) = self.percmap.get(&written)
+        {
+            let dur = self.unit.mul(self.length()?);
+            let tie = self.tie();
+            return Ok((Pitch::from_midi(key as i32, false), dur, tie));
+        }
+        let octave = octave - self.written_up.get(&voice).copied().unwrap_or(0);
         let alter = match explicit {
             Some(a) => {
                 self.measure_acc.insert((step, octave), a);

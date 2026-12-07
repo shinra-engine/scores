@@ -5,7 +5,9 @@
 //! JavaScript (see `src/wasm.rs`).
 
 pub mod abc;
+pub mod drums;
 pub mod gm;
+pub mod harmony;
 pub mod ir;
 pub mod midi;
 pub mod schedule;

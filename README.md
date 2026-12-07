@@ -37,6 +37,8 @@ A full score: `Score { title, meter, key, tempo, parts }`.
 | `X T M L Q K` header, modes (`Am`, `Ddor`, `F#mix` …) | tuplets `(3` |
 | voices `V:id name="…"`, `[V:id]`; each voice is a part | variant endings `[1` `|2` |
 | `%%MIDI program N`, `%%MIDI channel 10` (drums) | other inline fields `[K:…]` |
+| `%%percmap <note> <GM key> [head]` for drum parts | drum names in `%%percmap` |
+| octave clefs `clef=treble-8`, `bass-8` (written an octave up) | |
 | notes, `^ _ =` accidentals, `'` `,` octaves | mid-tune `M: L: K: Q:` |
 | lengths `2` `/` `//` `3/2` `/4`, broken rhythm `>` `<` | multi-measure rests `Z` |
 | rests `z` `x`, chords `[CEG]2`, ties `-` | |
@@ -60,7 +62,14 @@ notes and lyrics are skipped.
 
 ## Back ends
 
-- **ABC:** `abc::emit(&score)`.
+- **ABC:** `abc::emit(&score)`. Each part gets the clef a player expects:
+  - drums: `clef=perc`, written at drum-kit places (kick in the bottom space,
+    snare on the third space, toms on the staff, hi-hat and cymbals above with
+    x heads, pedal hi-hat below), linked to their GM keys with `%%percmap`
+    (see `src/drums.rs`);
+  - guitars (GM 25–32): `clef=treble-8`, written an octave up;
+  - basses (GM 33–40, contrabass): `clef=bass-8`, written an octave up;
+  - other parts that sit mostly below G3: `clef=bass`.
 - **Playback:** `schedule::schedule(&score)` puts every note of every part on
   one timeline in seconds. Repeats are expanded and tied notes merged. Each
   note keeps its `part`, `voice` and `event` index, so a player can highlight

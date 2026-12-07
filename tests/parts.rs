@@ -88,6 +88,48 @@ fn multi_part_round_trip() {
     assert!(text.contains("V:fl name=\"Flute\""));
     assert!(text.contains("%%MIDI program 42"));
     assert!(text.contains("%%MIDI channel 10"));
+    // Drums on the percussion clef at drum-kit places; the cello is low.
+    assert!(text.contains("V:dr name=\"Drums\" clef=perc\n"), "{text}");
+    assert!(text.contains("V:vc name=\"Cello\" clef=bass\n"), "{text}");
+    assert!(!text.contains("V:fl name=\"Flute\" clef"), "{text}");
+    assert!(text.contains("%%percmap F 36\n"), "{text}");
+    assert!(text.contains("%%percmap g 42 x\n"), "{text}");
+}
+
+#[test]
+fn drums_are_written_at_kit_places() {
+    // Kick, closed hi-hat (x head), snare: written at kit places, heard as GM keys.
+    let src = "X:1\nL:1/4\nV:dr clef=perc\n%%percmap F 36\n%%percmap c 38\n%%percmap g 42 x\nK:C\nV:dr\n%%MIDI channel 10\n[Fg] [cg] F c|]\n";
+    let s = abc::parse(src).unwrap();
+    let keys: Vec<Vec<i32>> = s.parts[0].voices[0]
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Note { pitch, .. } => Some(vec![pitch.midi()]),
+            Event::Chord { pitches, .. } => Some(pitches.iter().map(Pitch::midi).collect()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys, [vec![36, 42], vec![38, 42], vec![36], vec![38]]);
+    let text = abc::emit(&s);
+    assert!(text.contains("[Fg]"), "{text}");
+    assert_eq!(strip(s), strip(abc::parse(&text).unwrap()), "{text}");
+}
+
+#[test]
+fn bass_is_written_an_octave_up() {
+    // E1 (MIDI 28) on a bass guitar is written E2 under clef=bass-8.
+    let src =
+        "X:1\nL:1/4\nV:bs name=\"Bass\" clef=bass-8\nK:C\nV:bs\n%%MIDI program 33\nE, A, D G|]\n";
+    let s = abc::parse(src).unwrap();
+    let Event::Note { pitch, .. } = &s.parts[0].voices[0].events[0] else {
+        panic!()
+    };
+    assert_eq!(pitch.midi(), 28);
+    let text = abc::emit(&s);
+    assert!(text.contains("clef=bass-8"), "{text}");
+    assert!(text.contains("E, A, D G"), "{text}");
+    assert_eq!(strip(s), strip(abc::parse(&text).unwrap()), "{text}");
 }
 
 #[test]
@@ -252,4 +294,19 @@ fn midi_notes_crossing_a_bar_are_tied() {
 fn midi_errors() {
     assert!(midi::parse(b"not midi", 16).is_err());
     assert!(midi::parse(&sample_midi(), 5).is_err());
+}
+
+#[test]
+fn guitar_is_written_an_octave_up() {
+    // Low E string (E2, MIDI 40) on a nylon guitar is written E3 under treble-8.
+    let src = "X:1\nL:1/4\nV:gt name=\"Guitar\" clef=treble-8\nK:C\nV:gt\n%%MIDI program 24\nE, B, E G|]\n";
+    let s = abc::parse(src).unwrap();
+    let Event::Note { pitch, .. } = &s.parts[0].voices[0].events[0] else {
+        panic!()
+    };
+    assert_eq!(pitch.midi(), 40);
+    let text = abc::emit(&s);
+    assert!(text.contains("clef=treble-8"), "{text}");
+    assert!(text.contains("E, B, E G"), "{text}");
+    assert_eq!(strip(s), strip(abc::parse(&text).unwrap()), "{text}");
 }

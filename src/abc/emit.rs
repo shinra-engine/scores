@@ -1,9 +1,11 @@
 //! ABC back end: Score IR -> source text.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 use std::ops::Div;
 
+use crate::drums;
+use crate::harmony;
 use crate::ir::*;
 
 /// Bars per output line.
@@ -38,8 +40,29 @@ pub fn emit(score: &Score) -> String {
                 if let (0, Some(name)) = (v, &part.name) {
                     let _ = write!(out, " name=\"{}\"", name.replace('"', "'"));
                 }
+                if let Some((name, _)) = clef(part) {
+                    let _ = write!(out, " clef={name}");
+                }
                 out.push('\n');
             }
+        }
+    }
+    // Where each drum sound used is written on the percussion clef.
+    let used: BTreeSet<u8> = score
+        .parts
+        .iter()
+        .filter(|p| p.instrument.percussion)
+        .flat_map(|p| p.voices.iter().flat_map(|v| &v.events))
+        .flat_map(pitches)
+        .filter_map(|p| u8::try_from(p.midi()).ok())
+        .collect();
+    for key in used {
+        if let Some((note, head)) = drums::written(key) {
+            let _ = write!(out, "%%percmap {note} {key}");
+            if let Some(h) = head {
+                let _ = write!(out, " {h}");
+            }
+            out.push('\n');
         }
     }
     let _ = writeln!(out, "K:{}", key_name(&score.key));
@@ -62,6 +85,8 @@ pub fn emit(score: &Score) -> String {
                 }
             }
             let mut body = Emitter {
+                drums: part.instrument.percussion && !simple,
+                shift: clef(part).map_or(0, |(_, s)| s),
                 key: &score.key,
                 unit,
                 acc: HashMap::new(),
@@ -71,8 +96,14 @@ pub fn emit(score: &Score) -> String {
                 bars: 0,
                 out: String::new(),
             };
-            for e in &voice.events {
-                body.event(e);
+            for (i, e) in voice.events.iter().enumerate() {
+                let marks: String = voice
+                    .harmony
+                    .iter()
+                    .filter(|m| m.event as usize == i)
+                    .map(harmony::quoted)
+                    .collect();
+                body.event(e, &marks);
             }
             if !body.line.trim().is_empty() {
                 body.out.push_str(body.line.trim_end());
@@ -82,6 +113,46 @@ pub fn emit(score: &Score) -> String {
         }
     }
     out
+}
+
+/// The clef a part is drawn on, and how many octaves its notes are written
+/// above their sound: drums on the percussion clef; guitars on the octave
+/// treble clef and basses on the octave bass clef (both written an octave up,
+/// as their parts are); other low parts on the bass clef. None keeps treble.
+pub fn clef(part: &Part) -> Option<(&'static str, i8)> {
+    if part.instrument.percussion {
+        return Some(("perc", 0));
+    }
+    // GM 25–32 guitars: treble clef, sounding an octave below.
+    if matches!(part.instrument.program, 24..=31) {
+        return Some(("treble-8", 1));
+    }
+    // GM 33–40 basses, 44 contrabass: bass clef, sounding an octave below.
+    if matches!(part.instrument.program, 32..=39 | 43) {
+        return Some(("bass-8", 1));
+    }
+    let mut notes: Vec<i32> = part
+        .voices
+        .iter()
+        .flat_map(|v| &v.events)
+        .flat_map(pitches)
+        .map(Pitch::midi)
+        .collect();
+    if notes.is_empty() {
+        return None;
+    }
+    let mid = notes.len() / 2;
+    let median = *notes.select_nth_unstable(mid).1;
+    // Below G3 the treble clef needs ledger lines for most notes.
+    (median < 55).then_some(("bass", 0))
+}
+
+fn pitches(e: &Event) -> &[Pitch] {
+    match e {
+        Event::Note { pitch, .. } => std::slice::from_ref(pitch),
+        Event::Chord { pitches, .. } => pitches,
+        _ => &[],
+    }
 }
 
 /// ABC voice id: the part id, then `id_v2`, `id_v3` … for extra voices.
@@ -94,6 +165,10 @@ fn voice_id(part: &Part, v: usize) -> String {
 }
 
 struct Emitter<'a> {
+    /// Write drums at their drum-kit places (see `drums`).
+    drums: bool,
+    /// Octaves the notes are written above their sound.
+    shift: i8,
     key: &'a Key,
     unit: Frac,
     acc: HashMap<(Step, i8), i8>,
@@ -106,7 +181,8 @@ struct Emitter<'a> {
 }
 
 impl Emitter<'_> {
-    fn event(&mut self, e: &Event) {
+    /// Write an event, with the chord symbols and annotations on it (`marks`).
+    fn event(&mut self, e: &Event, marks: &str) {
         match e {
             Event::Bar { bar, .. } => {
                 if !self.line.is_empty() && !self.line.ends_with(' ') {
@@ -128,6 +204,7 @@ impl Emitter<'_> {
                 pitch, dur, tie, ..
             } => {
                 self.space_before();
+                self.line.push_str(marks);
                 let p = self.pitch(pitch);
                 self.line.push_str(&p);
                 self.length(*dur, *tie);
@@ -136,6 +213,7 @@ impl Emitter<'_> {
                 pitches, dur, tie, ..
             } => {
                 self.space_before();
+                self.line.push_str(marks);
                 self.line.push('[');
                 for p in pitches {
                     let s = self.pitch(p);
@@ -146,6 +224,7 @@ impl Emitter<'_> {
             }
             Event::Rest { dur, .. } => {
                 self.space_before();
+                self.line.push_str(marks);
                 self.line.push('z');
                 self.length(*dur, false);
             }
@@ -183,6 +262,15 @@ impl Emitter<'_> {
     }
 
     fn pitch(&mut self, p: &Pitch) -> String {
+        if self.drums
+            && let Some((note, _)) = u8::try_from(p.midi()).ok().and_then(drums::written)
+        {
+            return note.to_string();
+        }
+        let p = &Pitch {
+            octave: p.octave + self.shift,
+            ..p.clone()
+        };
         let mut s = String::new();
         let implied = self
             .acc

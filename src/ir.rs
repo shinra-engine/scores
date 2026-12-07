@@ -98,6 +98,113 @@ ir_type! {
     #[serde(rename_all = "camelCase")]
     pub struct Voice {
         pub events: Vec<Event>,
+        /// Chord symbols, Roman numerals and text written on the events.
+        #[serde(default)]
+        pub harmony: Vec<HarmonyMark>,
+    }
+
+    /// A note name without octave: a chord root or bass.
+    #[serde(rename_all = "camelCase")]
+    #[derive(Copy, Eq, Hash)]
+    pub struct NoteName {
+        pub step: Step,
+        pub alter: i8,
+    }
+
+    #[serde(rename_all = "camelCase")]
+    #[derive(Copy, Eq, Hash)]
+    pub enum Triad { Major, Minor, Diminished, Augmented, Sus2, Sus4, Power }
+
+    /// The seventh above the root: minor (C7), major (Cmaj7), diminished (Cdim7).
+    #[serde(rename_all = "camelCase")]
+    #[derive(Copy, Eq, Hash)]
+    pub enum Seventh { Minor, Major, Diminished }
+
+    /// A chord tone by its degree above the root, raised or lowered: ♭9, ♯11.
+    #[serde(rename_all = "camelCase")]
+    #[derive(Copy, Eq, Hash)]
+    pub struct Tone {
+        pub degree: u8,
+        pub alter: i8,
+    }
+
+    /// A chord symbol such as `Cm7b5/Gb`.
+    #[serde(rename_all = "camelCase")]
+    pub struct ChordName {
+        pub root: NoteName,
+        pub triad: Triad,
+        /// An added sixth (C6, Cm6, C6/9).
+        pub sixth: bool,
+        pub seventh: Option<Seventh>,
+        /// The highest stacked tone above the seventh: 9, 11 or 13.
+        pub extension: Option<u8>,
+        /// Raised or lowered tones: ♭5 ♯5 ♭9 ♯9 ♯11 ♭13.
+        pub alterations: Vec<Tone>,
+        /// Tones added without the ones between (add9).
+        pub added: Vec<Tone>,
+        /// Tones left out (no3, no5).
+        pub omitted: Vec<u8>,
+        /// `alt`: an altered dominant, tensions left to the player.
+        pub altered: bool,
+        /// The bass note of a slash chord.
+        pub bass: Option<NoteName>,
+    }
+
+    /// Chromatic chords named for their country: N6, It+6, Fr+6, Ger+6.
+    #[serde(rename_all = "camelCase")]
+    #[derive(Copy, Eq, Hash)]
+    pub enum Special { Neapolitan, Italian, French, German }
+
+    /// The triad quality a Roman numeral's sign gives (the case gives major or minor).
+    #[serde(rename_all = "camelCase")]
+    #[derive(Copy, Eq, Hash)]
+    pub enum RomanQuality { Diminished, HalfDiminished, Augmented, MajorSeventh }
+
+    /// One Roman numeral, e.g. `♭VI`, `viiø7`, `V65`.
+    #[serde(rename_all = "camelCase")]
+    pub struct RomanNumeral {
+        /// Raised or lowered from the scale degree (♭VI, ♯iv).
+        pub alter: i8,
+        /// Scale degree 1–7 of the root.
+        pub degree: u8,
+        pub special: Option<Special>,
+        /// Written in capitals: a major triad (unless `quality` says otherwise).
+        pub upper: bool,
+        pub quality: Option<RomanQuality>,
+        pub seventh: bool,
+        /// 0 root position, 1 first (6 / 65), 2 second (64 / 43), 3 third (42).
+        pub inversion: u8,
+        /// The root, spelled in the key it belongs to.
+        pub root: NoteName,
+    }
+
+    #[serde(tag = "kind", rename_all = "camelCase")]
+    pub enum Harmony {
+        Chord { chord: ChordName },
+        /// A chord over a chord, drawn one above the other (upper structures).
+        Poly { upper: ChordName, lower: ChordName },
+        /// `numerals[0]` is the chord; each one after is the key it is taken
+        /// from (`V7/V`: numerals = [V7, V]).
+        Roman { numerals: Vec<RomanNumeral> },
+        /// Any other text written on the music.
+        Text { text: String },
+    }
+
+    /// Where the text is written: the chord-symbol line, or an ABC annotation
+    /// (`"^…"` above, `"_…"` below, `"<…"` left, `">…"` right, `"@…"` free).
+    #[serde(rename_all = "camelCase")]
+    #[derive(Copy, Eq, Hash)]
+    pub enum Place { Chord, Above, Below, Left, Right, Free }
+
+    /// Harmony written on one event.
+    #[serde(rename_all = "camelCase")]
+    pub struct HarmonyMark {
+        /// Index into the voice's events.
+        pub event: u32,
+        pub place: Place,
+        pub harmony: Harmony,
+        /// The quoted text, quotes included.
+        pub span: Span,
     }
 
     /// One instrument's staff (or staves) in the full score.
@@ -338,7 +445,16 @@ impl Part {
             id: id.into(),
             name: None,
             instrument: Instrument::PIANO,
-            voices: vec![Voice { events: Vec::new() }],
+            voices: vec![Voice::default()],
+        }
+    }
+}
+
+impl Default for Voice {
+    fn default() -> Self {
+        Voice {
+            events: Vec::new(),
+            harmony: Vec::new(),
         }
     }
 }

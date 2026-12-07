@@ -183,10 +183,13 @@ pub fn parse(bytes: &[u8], grid: u32) -> Result<Score, String> {
         .unwrap_or(0);
     let total = end.div_ceil(measure).max(1) * measure;
     for (mut part, voices) in parts {
+        // Drum keys name sounds, not pitches: spell them one fixed way.
+        let flats = flats && !part.instrument.percussion;
         part.voices = voices
             .iter()
             .map(|items| Voice {
                 events: barify(items, measure, total, grid, flats),
+                harmony: Vec::new(),
             })
             .collect();
         score.parts.push(part);
@@ -284,27 +287,33 @@ fn barify(items: &[Item], measure: u32, total: u32, grid: u32, flats: bool) -> V
         while *pos < to {
             let bar_end = (*pos / measure + 1) * measure;
             let seg_end = to.min(bar_end);
-            let dur = Frac::new(seg_end - *pos, grid);
-            let tie = seg_end < to;
-            out.push(match midis {
-                None => Event::Rest { dur, span },
-                Some([m]) => Event::Note {
-                    pitch: Pitch::from_midi(*m, flats),
-                    dur,
-                    tie,
-                    span,
-                },
-                Some(ms) => {
-                    let mut ps: Vec<i32> = ms.to_vec();
-                    ps.sort();
-                    Event::Chord {
-                        pitches: ps.iter().map(|&m| Pitch::from_midi(m, flats)).collect(),
+            let pieces = drawable(seg_end - *pos, grid);
+            let last = pieces.len() - 1;
+            for (i, units) in pieces.into_iter().enumerate() {
+                let dur = Frac::new(units, grid);
+                // Pieces of one segment are tied; the last ties on if the note
+                // carries over the bar line.
+                let tie = i < last || seg_end < to;
+                out.push(match midis {
+                    None => Event::Rest { dur, span },
+                    Some([m]) => Event::Note {
+                        pitch: Pitch::from_midi(*m, flats),
                         dur,
                         tie,
                         span,
+                    },
+                    Some(ms) => {
+                        let mut ps: Vec<i32> = ms.to_vec();
+                        ps.sort();
+                        Event::Chord {
+                            pitches: ps.iter().map(|&m| Pitch::from_midi(m, flats)).collect(),
+                            dur,
+                            tie,
+                            span,
+                        }
                     }
-                }
-            });
+                });
+            }
             *pos = seg_end;
             if pos.is_multiple_of(measure) {
                 out.push(Event::Bar {
@@ -324,4 +333,49 @@ fn barify(items: &[Item], measure: u32, total: u32, grid: u32, flats: bool) -> V
     }
     fill(&mut out, &mut pos, total, None);
     out
+}
+
+/// Split `units` grid steps into lengths one note symbol can show: plain or
+/// dotted (1 or 3 times a power-of-two fraction of a whole note), longest
+/// first. A length with no such piece (a triplet-grid step) stays whole.
+fn drawable(units: u32, grid: u32) -> Vec<u32> {
+    let symbol = |u: u32| {
+        let f = Frac::new(u, grid);
+        matches!(f.num, 1 | 3) && f.den.is_power_of_two() && f.den >= f.num.min(2)
+    };
+    let mut out = Vec::new();
+    let mut rest = units;
+    while rest > 0 {
+        match (1..=rest).rev().find(|&u| symbol(u)) {
+            Some(u) => {
+                out.push(u);
+                rest -= u;
+            }
+            None => {
+                out.push(rest);
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drawable;
+
+    #[test]
+    fn lengths_split_into_note_symbols() {
+        // Sixteenth grid: 5 = quarter + sixteenth, 13 = dotted half + sixteenth.
+        assert_eq!(drawable(5, 16), [4, 1]);
+        assert_eq!(drawable(13, 16), [12, 1]);
+        assert_eq!(drawable(11, 16), [8, 3]);
+        assert_eq!(drawable(6, 16), [6]);
+        assert_eq!(drawable(16, 16), [16]);
+        // A whole-and-a-half bar in 6/4 is a dotted whole: 3/2.
+        assert_eq!(drawable(24, 16), [24]);
+        // Triplet grid: 1/12 has no symbol, so it is left alone.
+        assert_eq!(drawable(1, 12), [1]);
+        assert_eq!(drawable(3, 12), [3]);
+    }
 }
