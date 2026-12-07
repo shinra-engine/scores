@@ -35,6 +35,14 @@ fn strip(mut s: Score) -> Score {
             | Event::Bar { span, .. } => *span = Span { start: 0, end: 0 },
         }
     }
+    for m in s
+        .parts
+        .iter_mut()
+        .flat_map(|p| &mut p.voices)
+        .flat_map(|v| &mut v.harmony)
+    {
+        m.span = Span { start: 0, end: 0 };
+    }
     s
 }
 
@@ -118,9 +126,9 @@ fn drums_are_written_at_kit_places() {
 
 #[test]
 fn bass_is_written_an_octave_up() {
-    // E1 (MIDI 28) on a bass guitar is written E2 under clef=bass-8.
-    let src =
-        "X:1\nL:1/4\nV:bs name=\"Bass\" clef=bass-8\nK:C\nV:bs\n%%MIDI program 33\nE, A, D G|]\n";
+    // E1 (MIDI 28), the low string of a bass guitar, is written E2 (`E,,`)
+    // under clef=bass-8.
+    let src = "X:1\nL:1/4\nV:bs name=\"Bass\" clef=bass-8\nK:C\nV:bs\n%%MIDI program 33\nE,, A,, D, G,|]\n";
     let s = abc::parse(src).unwrap();
     let Event::Note { pitch, .. } = &s.parts[0].voices[0].events[0] else {
         panic!()
@@ -128,7 +136,7 @@ fn bass_is_written_an_octave_up() {
     assert_eq!(pitch.midi(), 28);
     let text = abc::emit(&s);
     assert!(text.contains("clef=bass-8"), "{text}");
-    assert!(text.contains("E, A, D G"), "{text}");
+    assert!(text.contains("E,,2 A,,2 D,2 G,2"), "{text}");
     assert_eq!(strip(s), strip(abc::parse(&text).unwrap()), "{text}");
 }
 
@@ -298,7 +306,8 @@ fn midi_errors() {
 
 #[test]
 fn guitar_is_written_an_octave_up() {
-    // Low E string (E2, MIDI 40) on a nylon guitar is written E3 under treble-8.
+    // The low string (E2, MIDI 40) of a nylon guitar is written E3 (`E,`)
+    // under clef=treble-8.
     let src = "X:1\nL:1/4\nV:gt name=\"Guitar\" clef=treble-8\nK:C\nV:gt\n%%MIDI program 24\nE, B, E G|]\n";
     let s = abc::parse(src).unwrap();
     let Event::Note { pitch, .. } = &s.parts[0].voices[0].events[0] else {
@@ -307,6 +316,6 @@ fn guitar_is_written_an_octave_up() {
     assert_eq!(pitch.midi(), 40);
     let text = abc::emit(&s);
     assert!(text.contains("clef=treble-8"), "{text}");
-    assert!(text.contains("E, B, E G"), "{text}");
+    assert!(text.contains("E,2 B,2 E2 G2"), "{text}");
     assert_eq!(strip(s), strip(abc::parse(&text).unwrap()), "{text}");
 }

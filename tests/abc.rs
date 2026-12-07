@@ -16,6 +16,14 @@ fn zero_spans(mut s: Score) -> Score {
             | Event::Bar { span, .. } => *span = z,
         }
     }
+    for m in s
+        .parts
+        .iter_mut()
+        .flat_map(|p| &mut p.voices)
+        .flat_map(|v| &mut v.harmony)
+    {
+        m.span = Span { start: 0, end: 0 };
+    }
     s
 }
 

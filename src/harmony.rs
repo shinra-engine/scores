@@ -56,6 +56,24 @@ fn normalise(text: &str) -> String {
 
 // ---------------------------------------------------------------- chord names
 
+impl ChordName {
+    /// The plain major triad on `root`, before any quality or tone is read.
+    pub fn major(root: NoteName) -> Self {
+        ChordName {
+            root,
+            triad: Triad::Major,
+            sixth: false,
+            seventh: None,
+            extension: None,
+            alterations: Vec::new(),
+            added: Vec::new(),
+            omitted: Vec::new(),
+            altered: false,
+            bass: None,
+        }
+    }
+}
+
 fn chord_or_poly(t: &str) -> Option<Harmony> {
     // A chord over a chord: `upper|lower`, `upper;lower` (two lines),
     // `upper over lower`, or `upper/lower` when lower is more than a note.
@@ -127,19 +145,7 @@ fn number(c: &[char], i: &mut usize) -> Option<u8> {
 fn chord_name(t: &str) -> Option<ChordName> {
     let c: Vec<char> = t.chars().collect();
     let mut i = 0;
-    let root = note_name(&c, &mut i)?;
-    let mut ch = ChordName {
-        root,
-        triad: Triad::Major,
-        sixth: false,
-        seventh: None,
-        extension: None,
-        alterations: Vec::new(),
-        added: Vec::new(),
-        omitted: Vec::new(),
-        altered: false,
-        bass: None,
-    };
+    let mut ch = ChordName::major(note_name(&c, &mut i)?);
     // A major seventh is asked for (maj, M, Δ) or the seventh is diminished (dim, °).
     let mut major = false;
     let mut delta = false;
@@ -612,7 +618,7 @@ impl fmt::Display for Harmony {
             Harmony::Chord { chord } => write!(f, "{chord}"),
             Harmony::Poly { upper, lower } => {
                 // `D/C` would read as a bass note: a bare lower triad needs `|`.
-                let bare = lower.triad == Triad::Major && lower.to_string().len() <= 2;
+                let bare = *lower == ChordName::major(lower.root);
                 write!(f, "{upper}{}{lower}", if bare { "|" } else { "/" })
             }
             Harmony::Roman { numerals } => {
